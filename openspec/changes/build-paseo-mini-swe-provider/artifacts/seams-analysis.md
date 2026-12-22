@@ -136,9 +136,12 @@ Analyzed 2026-12-22 UTC (2026-12-21 Pacific) on the Mac Studio for the OpenSpec 
 - Replace: bridge adapter internals (public subclass/wrapper seams, context management, model wrapper, approved-per-action environment), protocol v2 with validation, persistence v2 with replay/revert integrity, store, catalog, option schema, provider registration/status/installation, official icon, docs and tests.
 - Refuse honestly (do not advertise): output schema, file/both rewind, subsessions, MCP tool policy.
 
-## 6. Checkpoint decisions for the Director
+## 6. Checkpoint outcome — confirmed by the Director (2026-12-22 23:19 UTC / 3:19 PM Pacific)
 
-1. **Target folder/repository.** This session's worktree is `security-tuned-model` (wrong project). I found and initialized the empty folder `~/Documents/repos/paseo-mini-swe-provider` instead. Confirm this is the intended home and the GitHub repo name `overlabbed-com/paseo-mini-swe-provider` (the org has no mini-swe repo yet).
-2. **Scope reading.** Confirm this is a Paseo provider for mini-swe-agent (like the early version), not a DeepSeek Harness-side plugin; the phrase "mini-swe provider for Deepseek Harness" could be read either way.
-3. **Logo.** Official mark identified unambiguously: `docs/assets/mini_square.svg` (theme logo + favicon in upstream `mkdocs.yml`, 10,762 bytes, SHA-256 `14f549e2…`), used as the provider icon; `mini-swe-agent-banner.svg` is the wide README hero. Confirm the plan to ship the square mark as `icon.svg` with MIT attribution.
-4. **Non-addressable surfaces.** Confirm v1 refuses `prompt.output_schema`, `session.revert.files/both`, `session.subsession`, `permission.tool_policy` rather than simulating them (file snapshots via git can be a later opt-in).
+1. **Target folder/repository — confirmed.** This session's worktree is `security-tuned-model` (wrong project). The new repository is `~/Documents/repos/paseo-mini-swe-provider`, and the GitHub repository is `overlabbed-com/paseo-mini-swe-provider` (the org had no mini-swe repo before this).
+2. **Scope — confirmed.** The product is a Paseo provider for mini-swe-agent (like the early version), not a DeepSeek Harness-side plugin.
+3. **Logo — confirmed.** The official mark is `docs/assets/mini_square.svg` (theme logo + favicon in upstream `mkdocs.yml`, 10,762 bytes, SHA-256 `14f549e2a0d3be26c587f188d467ef6ff1419f38671af3ca0dd86dd27ac76d02`), shipped as `icon.svg` with MIT attribution in `THIRD-PARTY-NOTICES.md`; `mini-swe-agent-banner.svg` is the wide README hero. Both assets and the notice are already committed.
+4. **Non-addressable surfaces — confirmed for v1.** The provider refuses `prompt.output_schema`, `session.revert.files/both`, `session.subsession`, `permission.tool_policy` rather than simulating them; file snapshots via git can be a later opt-in.
+5. **Proceed — spec only.** The Director asked to finalize the spec with all details and pick up the remaining work in a new session, with a link to the spec. The draft is complete and committed; implementation tasks remain unchecked.
+
+See `artifacts/director-checkpoint.md` for the recorded answers.

@@ -27,7 +27,7 @@ On `session.open` the provider SHALL start one isolated conversation runtime, em
 
 ### Requirement: Persistence and faithful replay
 
-The provider SHALL advertise `session.persistence`, emit opaque versioned persistence after each state change, and accept it on a later open. Resuming MUST restore messages, cost, call counts, exit status, submission and context state without model calls. With `history: "replay"`, the provider SHALL publish the retained timeline rows and each retained turn's completed event with metrics before `session.ready`, carrying the same revert points as live rows. `history: "skip"` publishes no rows.
+The provider SHALL advertise `session.persistence`, emit opaque versioned persistence after each state change, and accept it on a later open. Resuming MUST restore messages, cost, call counts, exit status, submission and context state without model calls. With `history: "replay"`, the provider SHALL publish the retained timeline rows and each retained turn's terminal event with metrics before `session.ready`, carrying the same revert points as live rows. `history: "skip"` publishes no rows.
 
 #### Scenario: Resume restores the conversation without model calls
 
