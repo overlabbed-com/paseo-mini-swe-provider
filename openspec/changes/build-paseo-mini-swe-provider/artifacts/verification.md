@@ -33,9 +33,9 @@ added 321 packages, and audited 322 packages in 3s
 Run directly and again inside `npm run check`:
 
 ```text
-ℹ tests 94
+ℹ tests 116
 ℹ suites 0
-ℹ pass 94
+ℹ pass 116
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
@@ -52,8 +52,8 @@ Aggregator output (typecheck, `npm test`, coverage, docs, gen check, mutation se
 mutation suite):
 
 ```text
-ℹ tests 94
-ℹ pass 94
+ℹ tests 116
+ℹ pass 116
 ℹ fail 0
 coverage matrix ok: 64 rows, all required entries mapped to existing tests
 docs check ok: sections, options, capabilities, disclosures, attribution and claims verified
@@ -74,7 +74,7 @@ MUTANT version-gate: killed (exit 1)
 Real bridge + mini-swe-agent 3.1.0 contract/unit/e2e suite plus improvement tool tests:
 
 ```text
-Ran 46 tests in 69.376s
+Ran 65 tests in 95.742s
 OK
 ```
 
@@ -155,3 +155,42 @@ These are not verified and must not be reported as deployed:
   `docs/experiments/0001-repo-map.md` records the plan and an explicit not-run verdict.
 - `9.1` final coverage document's live lane remains pending the report in `7.3`.
 - Spec sync/archive follows only after Director acceptance per the tasks workflow note.
+
+## Code review and remediation passes
+
+After commit `c9525be` was prepared, two independent read-only reviews (advisory and
+adversarial, with adversarial sub-reviews of host, bridge, and tooling) blocked release
+and reproduced defects in the real host/bridge paths. The first remediation pass fixed
+real-model multi-turn `role:"exit"` filtering, whitelist whole-command matching, effective
+environment propagation and redaction, archive read-modify-write serialization and legacy
+archive, immediate prompt/steer/interrupt ordering, recursive credential/routing option
+validation, stderr line buffering and longest-first redaction, repo-map symlink/FIFO
+bounds, process-tree termination and bounded post-kill drains, manual-compact frame shape,
+unnegotiated plugin rows, live acceptance fail-closed behavior, and docs disclosure.
+
+A second adversarial pass found eight remaining items, all addressed before this record:
+tool output and image size bounds before state/persistence plus explicit oversized-frame
+failure, stderr boundary overlap preservation, hyphenated query credential rejection,
+optimistic live archive state with rollback, background/setsid descendant tracking and
+reaping, request.cancel limited to probes so configure cannot desync from the bridge,
+separation of automated and manual live-acceptance checks with a passing automated verdict,
+and `--ignore-duration` for cross-host CI baseline comparison. Denied, canceled, and skipped
+actions now receive tagged neutral tool observations so every `tool_call_id` has a
+matching tool response and replay shows canceled rather than failed cards.
+
+Final local verification at 2026-12-23 01:20 UTC (2026-12-22 5:20 PM Pacific):
+
+- `npm run check`: exit 0 — typecheck, 116 Node tests passed, 64-row coverage matrix,
+  docs/claims, embedded bridge drift, mutation selftest, 7/7 mutants killed.
+- `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 test/bridge/run_all.py`:
+  65 tests in 95.742s, OK (real bridge + mini-swe-agent 3.1.0, strict tool-history
+  regression coverage, offline eval and analyzer fixtures).
+- `python3 scripts/eval.py offline --report evals/reports/offline.json`: 5/5 passed.
+- `python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json --ignore-duration`:
+  exit 0, passRate/calls/cost unchanged, no regressions.
+- `openspec validate build-paseo-mini-swe-provider --strict`: Change is valid.
+
+Live push/tag, installed-daemon deployment, real-model live acceptance, live baseline
+evaluation and the repoMap A/B experiment remain unrun and require operator approval;
+the live acceptance harness now reports automated scenarios separately from the seven
+manual pending checks and never returns exit 0 unless every automated scenario passes.

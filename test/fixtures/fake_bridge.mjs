@@ -163,13 +163,37 @@ async function runTurn(frame) {
     messages.push({ role: "exit", content: submission, extra: { exit_status: exitStatus, submission } });
   }
   emit({ t: "state", mini: snapshot() });
-  emit({ t: "turn_end", turnId, state: "completed", exitStatus, metrics: [] });
+  const unapplied =
+    env.FAKE_UNAPPLIED_STEERS && turnCounter === 1
+      ? env.FAKE_UNAPPLIED_STEERS.split("|").map((text) => ({ text }))
+      : [];
+  emit({
+    t: "turn_end",
+    turnId,
+    state: "completed",
+    exitStatus,
+    metrics: [],
+    ...(unapplied.length > 0 ? { unappliedSteers: unapplied } : {}),
+  });
   activeTurnId = null;
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 emitHello();
 if (env.FAKE_STDERR_LEAK) process.stderr.write(`bridge stderr leak ${env.FAKE_STDERR_LEAK}\n`);
+if (env.FAKE_SPLIT_STDERR_VALUE) {
+  const value = String(env.FAKE_SPLIT_STDERR_VALUE);
+  const middle = Math.ceil(value.length / 2);
+  process.stderr.write(`bridge split prefix ${value.slice(0, middle)}`);
+  setTimeout(() => process.stderr.write(`${value.slice(middle)} suffix\n`), 40);
+}
+if (env.FAKE_BOUNDARY_STDERR_VALUE) {
+  const value = String(env.FAKE_BOUNDARY_STDERR_VALUE);
+  const middle = Math.ceil(value.length / 2);
+  process.stderr.write(`${"x".repeat(1024 * 1024 - 5)}${value.slice(0, middle)}`);
+  setTimeout(() => process.stderr.write(`${value.slice(middle)} END\n`), 40);
+}
+if (env.FAKE_HUGE_LINE) process.stdout.write(`${"x".repeat(17 * 1024 * 1024)}\n`);
 rl.on("line", (line) => {
   let frame;
   try {
@@ -202,6 +226,9 @@ rl.on("line", (line) => {
     emit({ t: "opened", cwd: frame.cwd, model: currentModel, contextClass, contextWindow });
     if (env.FAKE_OPEN_NOTICE) emit({ t: "notice", severity: "info", title: "Repository map pre-loaded", description: env.FAKE_OPEN_NOTICE });
     if (env.FAKE_LEAK_VALUE) emit({ t: "notice", severity: "warning", title: "Leak check", description: `value=${env.FAKE_LEAK_VALUE}` });
+    if (env.FAKE_ECHO_ENV_NAME) {
+      emit({ t: "notice", severity: "warning", title: "Env check", description: `value=${env[env.FAKE_ECHO_ENV_NAME] ?? ""}` });
+    }
     emit({ t: "ready" });
   } else if (frame.t === "prompt") {
     void runTurn(frame);
@@ -210,15 +237,19 @@ rl.on("line", (line) => {
   } else if (frame.t === "steer") {
     // Host tests assert the frame via FAKE_RECORD; ack by emitting a state update later is unnecessary.
   } else if (frame.t === "configure") {
-    if (env.FAKE_CONFIGURE_ERROR) {
-      emit({ t: "error", requestId: frame.requestId, code: env.FAKE_CONFIGURE_ERROR, message: "fake configure failure" });
-    } else if (frame.changes?.model === "bad-model") {
-      emit({ t: "error", requestId: frame.requestId, code: "INVALID_OPTION", message: "Invalid option model: bad-model" });
-    } else {
-      if (frame.changes?.mode) mode = frame.changes.mode;
-      if (frame.changes?.model) currentModel = frame.changes.model;
-      emit({ t: "configured", requestId: frame.requestId, model: currentModel, contextWindow });
-    }
+    const finishConfigure = () => {
+      if (env.FAKE_CONFIGURE_ERROR) {
+        emit({ t: "error", requestId: frame.requestId, code: env.FAKE_CONFIGURE_ERROR, message: "fake configure failure" });
+      } else if (frame.changes?.model === "bad-model") {
+        emit({ t: "error", requestId: frame.requestId, code: "INVALID_OPTION", message: "Invalid option model: bad-model" });
+      } else {
+        if (frame.changes?.mode) mode = frame.changes.mode;
+        if (frame.changes?.model) currentModel = frame.changes.model;
+        emit({ t: "configured", requestId: frame.requestId, model: currentModel, contextWindow });
+      }
+    };
+    if (env.FAKE_DELAY_CONFIGURE_MS) setTimeout(finishConfigure, Number(env.FAKE_DELAY_CONFIGURE_MS));
+    else finishConfigure();
   } else if (frame.t === "rewind") {
     if (env.FAKE_REVERT_BUSY) {
       emit({ t: "error", requestId: frame.requestId, code: "REVERT_BUSY", message: "busy" });

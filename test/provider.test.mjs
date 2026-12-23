@@ -166,6 +166,10 @@ test("checkForUpdates reports current, available and unknown without throwing", 
     const available = await provider.installation.checkForUpdates({ installedVersion: "3.1.0", signal: new AbortController().signal });
     assert.equal(available.status, "available");
     assert.deepEqual(available.versions, ["3.2.0"]);
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ info: { version: "4.0.0" } }) });
+    const nextMajor = await provider.installation.checkForUpdates({ installedVersion: "3.1.0", signal: new AbortController().signal });
+    assert.equal(nextMajor.status, "unknown");
+    assert.match(nextMajor.message, /outside the supported/);
     globalThis.fetch = async () => ({ ok: false, status: 503 });
     const httpError = await provider.installation.checkForUpdates({ installedVersion: "3.1.0", signal: new AbortController().signal });
     assert.equal(httpError.status, "unknown");
@@ -184,12 +188,14 @@ test("update streams pip output, returns failure on nonzero and kills the tree o
   newHome();
   const provider = createMiniSweProvider();
   const reports = [];
+  const argsFile = join(await mkdtemp(join(tmpdir(), "mini-pip-args-")), "args.json");
   const ok = await provider.installation.update({
-    launch: makeLaunch({ FAKE_PIP_EXIT_CODE: "0" }, { command: process.execPath, args: [FAKE_PIP] }),
+    launch: makeLaunch({ FAKE_PIP_EXIT_CODE: "0", FAKE_PIP_ARGS_FILE: argsFile }, { command: process.execPath, args: [FAKE_PIP] }),
     signal: new AbortController().signal,
     report: (event) => reports.push(event),
   });
   assert.equal(ok.status, "succeeded");
+  assert.equal(JSON.parse(await readFile(argsFile, "utf8")).includes("mini-swe-agent>=3.1.0,<4.0.0"), true);
   assert.ok(reports.some((event) => event.type === "stdout" && event.text.includes("fake pip stdout")));
   assert.ok(reports.some((event) => event.type === "stderr" && event.text.includes("fake pip stderr")));
   const failed = await provider.installation.update({

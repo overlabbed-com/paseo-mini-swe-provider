@@ -71,7 +71,7 @@ export function storeDir(): string {
 
 /** Path-safe filename: readable prefix, full SHA-256 suffix so distinct ids never collide. */
 export function filenameFor(sessionId: string): string {
-  const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 24) || "session";
+  const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 24).replace(/^\.+/u, "") || "session";
   const hash = createHash("sha256").update(sessionId, "utf8").digest("hex");
   return `${safe}-${hash}.json`;
 }
@@ -85,7 +85,18 @@ export function pathFor(sessionId: string): string {
   return path;
 }
 
-const writeQueues = new Map<string, Promise<void>>();
+const writeQueues = new Map<string, Promise<unknown>>();
+
+async function withWriteQueue<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+  const previous = writeQueues.get(filePath) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  writeQueues.set(filePath, next);
+  try {
+    return await next;
+  } finally {
+    if (writeQueues.get(filePath) === next) writeQueues.delete(filePath);
+  }
+}
 
 async function atomicWrite(directory: string, filePath: string, content: string, mode = 0o600): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -106,18 +117,9 @@ export async function saveSession(record: StoredSession): Promise<void> {
   const parsed = StoredSessionSchema.parse(record);
   const directory = storeDir();
   const filePath = pathFor(parsed.sessionId);
-  const previous = writeQueues.get(filePath) ?? Promise.resolve();
-  const next = previous
-    .catch(() => {})
-    .then(async () => {
-      await atomicWrite(directory, filePath, `${JSON.stringify(parsed, null, 2)}\n`);
-    });
-  writeQueues.set(filePath, next);
-  try {
-    await next;
-  } finally {
-    if (writeQueues.get(filePath) === next) writeQueues.delete(filePath);
-  }
+  await withWriteQueue(filePath, async () => {
+    await atomicWrite(directory, filePath, `${JSON.stringify(parsed, null, 2)}\n`);
+  });
 }
 
 export function toPersistence(record: StoredSession): ProviderPersistence {
@@ -268,7 +270,7 @@ function mapLegacyRecord(legacy: LegacyRecord, filename: string): StoredSession 
   }
 }
 
-function parseStoredFile(raw: string, filename: string): StoredSession | undefined {
+function parseStoredFile(raw: string, filename: string): { record: StoredSession; legacy: boolean } | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -279,9 +281,33 @@ function parseStoredFile(raw: string, filename: string): StoredSession | undefin
   const record = parsed as Record<string, unknown>;
   if (record.v === 2) {
     const v2 = StoredSessionSchema.safeParse(record);
-    return v2.success ? v2.data : undefined;
+    return v2.success ? { record: v2.data, legacy: false } : undefined;
   }
-  if (record.version === 1) return mapLegacyRecord(record as unknown as LegacyRecord, filename);
+  if (record.version === 1) {
+    const mapped = mapLegacyRecord(record as unknown as LegacyRecord, filename);
+    return mapped === undefined ? undefined : { record: mapped, legacy: true };
+  }
+  return undefined;
+}
+
+async function findLegacyRecord(sessionId: string): Promise<StoredSession | undefined> {
+  let names: string[];
+  try {
+    names = await readdir(storeDir());
+  } catch {
+    return undefined;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.startsWith(".")) continue;
+    let raw: string;
+    try {
+      raw = await readFile(join(storeDir(), name), "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parseStoredFile(raw, name);
+    if (parsed?.legacy && parsed.record.sessionId === sessionId) return parsed.record;
+  }
   return undefined;
 }
 
@@ -299,7 +325,7 @@ export async function listSessions(
   }
   const needle = (query ?? "").trim().toLowerCase();
   const maximum = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 50;
-  const rows: Array<{ summary: ProviderSessionSummary; record: StoredSession }> = [];
+  const bySession = new Map<string, { record: StoredSession; legacy: boolean }>();
   for (const name of names) {
     if (!name.endsWith(".json") || name.startsWith(".")) continue;
     let raw: string;
@@ -308,19 +334,29 @@ export async function listSessions(
     } catch {
       continue;
     }
-    const record = parseStoredFile(raw, name);
-    if (record === undefined || record.archived) continue;
+    const parsed = parseStoredFile(raw, name);
+    if (parsed === undefined) continue;
+    const existing = bySession.get(parsed.record.sessionId);
+    if (existing === undefined || (existing.legacy && !parsed.legacy)) {
+      bySession.set(parsed.record.sessionId, parsed);
+    }
+  }
+  const rows: Array<{ summary: ProviderSessionSummary; record: StoredSession }> = [];
+  for (const { record } of bySession.values()) {
+    if (record.archived) continue;
     if (cwd !== undefined && cwd !== "" && record.cwd !== cwd) continue;
     if (needle !== "" && !record.title.toLowerCase().includes(needle)) continue;
     const cost = Number.isFinite(record.mini.cost) ? record.mini.cost : 0;
-    const summary: ProviderSessionSummary = {
-      persistence: toPersistence(record),
-      cwd: record.cwd,
-      title: record.title,
-      description: `${record.mini.messages.length} messages · $${cost.toFixed(4)} · ${record.mini.exitStatus || "in progress"}`,
-      updatedAt: record.updatedAt,
-    };
-    rows.push({ summary, record });
+    rows.push({
+      record,
+      summary: {
+        persistence: toPersistence(record),
+        cwd: record.cwd,
+        title: record.title,
+        description: `${record.mini.messages.length} messages · $${cost.toFixed(4)} · ${record.mini.exitStatus || "in progress"}`,
+        updatedAt: record.updatedAt,
+      },
+    });
   }
   rows.sort((left, right) => (right.record.updatedAt ?? "").localeCompare(left.record.updatedAt ?? ""));
   return rows.slice(0, maximum).map((row) => row.summary);
@@ -329,13 +365,18 @@ export async function listSessions(
 export async function archiveSession(persistence: ProviderPersistence, archived: boolean): Promise<ProviderSessionSummary> {
   const record = validatePersistence(persistence);
   if (record === undefined) throw new BridgeError("Archive requires v2 persistence", "UNSUPPORTED_PERSISTENCE");
-  const existing = await readStoredSession(record.sessionId);
-  const next: StoredSession = {
-    ...(existing ?? record),
-    archived,
-    updatedAt: new Date().toISOString(),
-  };
-  await saveSession(next);
+  const directory = storeDir();
+  const filePath = pathFor(record.sessionId);
+  const next = await withWriteQueue(filePath, async () => {
+    const existing = (await readStoredSession(record.sessionId)) ?? (await findLegacyRecord(record.sessionId));
+    const candidate = StoredSessionSchema.parse({
+      ...(existing ?? record),
+      archived,
+      updatedAt: new Date().toISOString(),
+    });
+    await atomicWrite(directory, filePath, `${JSON.stringify(candidate, null, 2)}\n`);
+    return candidate;
+  });
   const cost = Number.isFinite(next.mini.cost) ? next.mini.cost : 0;
   return {
     persistence: toPersistence(next),

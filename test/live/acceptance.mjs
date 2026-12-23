@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Opt-in live acceptance harness against the installed Paseo daemon and gateway model.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
@@ -15,47 +15,146 @@ const reportPath = args.includes("--report")
   ? resolve(args[args.indexOf("--report") + 1])
   : join(root, "openspec", "changes", "build-paseo-mini-swe-provider", "artifacts", "live-acceptance.json");
 
-const SCENARIOS = [
+const AUTOMATED_SCENARIOS = [
   "probe-paseo",
   "probe-mini",
   "open-turn-tool-submission",
   "list-search",
   "archive",
+  "image",
+];
+const MANUAL_SCENARIOS = [
   "permission-allow-deny",
   "steer",
   "interrupt",
   "configure",
   "persistence-replay",
   "rewind",
-  "image",
   "compaction-metrics",
 ];
+const SCENARIO_NAMES = new Set(AUTOMATED_SCENARIOS);
+const SCENARIO_STATUSES = ["passed", "failed"];
+const OVERALL_STATUSES = ["passed", "failed"];
+const ACCEPTANCE_TOKEN = "ACCEPTANCE_TOKEN_5112";
+
+function validateSchema(value, schema, path = "$") {
+  const errors = [];
+  const actual = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+  if (schema.type !== undefined && actual !== schema.type) {
+    errors.push(`${path}: expected ${schema.type}, got ${actual}`);
+    return errors;
+  }
+  if (schema.enum !== undefined && !schema.enum.includes(value)) {
+    errors.push(`${path}: ${JSON.stringify(value)} is not one of ${JSON.stringify(schema.enum)}`);
+  }
+  if (actual === "string") {
+    if (schema.minLength !== undefined && value.length < schema.minLength) errors.push(`${path}: shorter than ${schema.minLength}`);
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) errors.push(`${path}: does not match ${schema.pattern}`);
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) errors.push(`${path}: fewer than ${schema.minItems} items`);
+    if (schema.uniqueItems === true) {
+      const seen = new Set();
+      for (const item of value) {
+        const key = JSON.stringify(item);
+        if (seen.has(key)) errors.push(`${path}: duplicate item ${key}`);
+        seen.add(key);
+      }
+    }
+    if (schema.items !== undefined) value.forEach((item, index) => errors.push(...validateSchema(item, schema.items, `${path}[${index}]`)));
+  }
+  if (actual === "object") {
+    for (const key of schema.required ?? []) {
+      if (!(key in value)) errors.push(`${path}: missing required property ${key}`);
+    }
+    for (const [key, child] of Object.entries(schema.properties ?? {})) {
+      if (key in value) errors.push(...validateSchema(value[key], child, `${path}.${key}`));
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (!(schema.properties && key in schema.properties)) errors.push(`${path}: unexpected property ${key}`);
+      }
+    }
+  }
+  return errors;
+}
+
+const SCENARIO_RESULT_SCHEMA = {
+  type: "object",
+  required: ["name", "status", "evidence"],
+  additionalProperties: false,
+  properties: {
+    name: { type: "string", enum: AUTOMATED_SCENARIOS },
+    status: { type: "string", enum: SCENARIO_STATUSES },
+    evidence: { type: "string" },
+  },
+};
 
 const REPORT_SCHEMA = {
   type: "object",
-  required: ["paseoVersion", "miniVersion", "model", "startedAt", "endedAt", "scenarios"],
+  required: ["paseoVersion", "miniVersion", "model", "startedAt", "endedAt", "status", "scenarios", "manualPending"],
+  additionalProperties: false,
   properties: {
     paseoVersion: { type: "string" },
     miniVersion: { type: "string" },
     model: { type: "string" },
     startedAt: { type: "string" },
     endedAt: { type: "string" },
-    scenarios: { type: "array" },
+    status: { type: "string", enum: OVERALL_STATUSES },
+    scenarios: { type: "array", minItems: AUTOMATED_SCENARIOS.length, items: SCENARIO_RESULT_SCHEMA },
+    manualPending: { type: "array", minItems: MANUAL_SCENARIOS.length, uniqueItems: true, items: { type: "string", enum: MANUAL_SCENARIOS } },
   },
 };
 
-function schemaLooksValid() {
-  return SCENARIOS.length > 0 && REPORT_SCHEMA.required.every((key) => typeof key === "string") && SCENARIOS.every((name) => typeof name === "string");
+const PLAN_SCHEMA = {
+  type: "object",
+  required: ["dryRun", "schemaValid", "reportSchemaValid", "scenarioNamesUnique", "requiredEnv", "scenarios", "manualScenarios", "reportSchema"],
+  properties: {
+    dryRun: { type: "boolean", enum: [true] },
+    schemaValid: { type: "boolean" },
+    reportSchemaValid: { type: "boolean" },
+    scenarioNamesUnique: { type: "boolean" },
+    requiredEnv: { type: "array", minItems: 1, items: { type: "string" } },
+    scenarios: { type: "array", minItems: AUTOMATED_SCENARIOS.length, uniqueItems: true, items: { type: "string", enum: AUTOMATED_SCENARIOS } },
+    manualScenarios: { type: "array", minItems: MANUAL_SCENARIOS.length, uniqueItems: true, items: { type: "string", enum: MANUAL_SCENARIOS } },
+    reportSchema: { type: "object" },
+  },
+};
+
+function dryRunPlan() {
+  const timestamp = new Date().toISOString();
+  const sampleReport = {
+    paseoVersion: "unknown",
+    miniVersion: "unknown",
+    model: "",
+    startedAt: timestamp,
+    endedAt: timestamp,
+    status: "failed",
+    scenarios: AUTOMATED_SCENARIOS.map((name) => ({ name, status: "failed", evidence: "dry-run sample" })),
+    manualPending: MANUAL_SCENARIOS,
+  };
+  const reportErrors = validateSchema(sampleReport, REPORT_SCHEMA);
+  const plan = {
+    dryRun: true,
+    schemaValid: true,
+    reportSchemaValid: reportErrors.length === 0,
+    scenarioNamesUnique: SCENARIO_NAMES.size === AUTOMATED_SCENARIOS.length && new Set(MANUAL_SCENARIOS).size === MANUAL_SCENARIOS.length,
+    requiredEnv: ["PASEO_LIVE_ACCEPTANCE=1"],
+    scenarios: AUTOMATED_SCENARIOS,
+    manualScenarios: MANUAL_SCENARIOS,
+    reportSchema: REPORT_SCHEMA,
+    schemaErrors: reportErrors,
+  };
+  const planErrors = validateSchema(plan, PLAN_SCHEMA);
+  if (!plan.scenarioNamesUnique) planErrors.push("scenario names are not unique");
+  planErrors.push(...reportErrors.map((error) => `reportSchema: ${error}`));
+  plan.schemaValid = planErrors.length === 0;
+  plan.schemaErrors = planErrors;
+  return plan;
 }
 
 if (dryRun) {
-  const plan = {
-    dryRun: true,
-    schemaValid: schemaLooksValid(),
-    requiredEnv: ["PASEO_LIVE_ACCEPTANCE=1"],
-    scenarios: SCENARIOS,
-    reportSchema: REPORT_SCHEMA,
-  };
+  const plan = dryRunPlan();
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
   process.exit(plan.schemaValid ? 0 : 1);
 }
@@ -82,24 +181,76 @@ function parseJson(stdout) {
   }
 }
 
+function extractAgentId(parsed) {
+  if (typeof parsed === "string" && parsed.trim() !== "") return parsed.trim();
+  if (parsed && typeof parsed === "object") {
+    for (const candidate of [parsed.id, parsed.agentId, parsed.agent?.id]) {
+      if (typeof candidate === "string" && candidate.trim() !== "") return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function listingEntries(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === "object") {
+    for (const key of ["data", "agents", "items", "sessions"]) {
+      if (Array.isArray(parsed[key])) return parsed[key];
+    }
+  }
+  return undefined;
+}
+
+function listingEntryId(entry) {
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const candidate of [entry.id, entry.agentId, entry.agent?.id]) {
+    if (typeof candidate === "string") return candidate;
+  }
+  return undefined;
+}
+
+function inspectRunEvidence(text) {
+  // A prompt echo alone must not satisfy this: require the token plus a tool event and a submission marker.
+  const missing = [];
+  if (!text.includes(ACCEPTANCE_TOKEN)) missing.push("acceptance token in logs");
+  const toolEvidence =
+    /"(?:type|kind|event)"\s*:\s*"(?:tool[^"]*|bash|command)"/i.test(text) ||
+    /\b(?:tool_call|tool_start|tool_result|tool-card|mini-tool)\b/i.test(text) ||
+    /"tool"\s*:/.test(text);
+  if (!toolEvidence) missing.push("tool call/result evidence in logs");
+  const submissionEvidence =
+    /mini-submission/i.test(text) ||
+    /"(?:type|kind|event)"\s*:\s*"submission"/i.test(text) ||
+    /"(?:kind|name)"\s*:\s*"mini-submission"/i.test(text);
+  if (!submissionEvidence) missing.push("submission evidence in logs");
+  return missing;
+}
+
 const startedAt = new Date().toISOString();
-const scenario = (name, status, evidence) => ({ name, status, evidence: String(evidence ?? "").slice(-2000) });
-const results = [];
+const scenarioMap = new Map();
+function recordScenario(name, status, evidence) {
+  if (!SCENARIO_NAMES.has(name)) throw new Error(`unknown scenario ${name}`);
+  if (!SCENARIO_STATUSES.includes(status)) throw new Error(`unknown scenario status ${status}`);
+  if (scenarioMap.has(name)) throw new Error(`duplicate scenario ${name}`);
+  scenarioMap.set(name, { name, status, evidence: String(evidence ?? "").slice(-2000) });
+}
 let paseoVersion = "unknown";
 let miniVersion = "unknown";
 const model = args.includes("--model") ? args[args.indexOf("--model") + 1] : (process.env.MSWEA_MODEL_NAME || process.env.MINI_SWE_MODELS?.split(",")[0]?.split("|")[0] || "");
 
 const version = run("paseo", ["--version"]);
-if (version.ok) {
-  paseoVersion = version.stdout.trim();
-  results.push(scenario("probe-paseo", "passed", version.stdout));
-} else {
-  results.push(scenario("probe-paseo", "failed", version.stderr || version.stdout));
-}
 const plugins = run("paseo", ["--json", "plugin", "ls", "mini-swe-provider"]);
-results.push(scenario("list-search", plugins.ok ? "passed" : "failed", plugins.stdout || plugins.stderr));
+const probePaseoOk = version.ok && /\d+\.\d+/.test(version.stdout) && plugins.ok && /mini-swe-provider/.test(plugins.stdout);
+if (version.ok) paseoVersion = version.stdout.trim();
+recordScenario(
+  "probe-paseo",
+  probePaseoOk ? "passed" : "failed",
+  `${version.stdout || version.stderr}\n${plugins.stdout || plugins.stderr}`,
+);
+
 const diagnostic = run("paseo", ["--json", "provider", "diagnostic", "mini-swe"]);
-results.push(scenario("probe-mini", diagnostic.ok && /3\.1\.0/.test(diagnostic.stdout) ? "passed" : "failed", diagnostic.stdout || diagnostic.stderr));
+recordScenario("probe-mini", diagnostic.ok && /3\.1\.0/.test(diagnostic.stdout) ? "passed" : "failed", diagnostic.stdout || diagnostic.stderr);
+
 const selftest = run(process.env.MINI_SWE_PYTHON || "python3", [join(root, "server", "bridge", "mini_bridge.py"), "--selftest"], { env: { MINI_SWE_BRIDGE: "" } });
 const selfJson = parseJson(selftest.stdout);
 if (selfJson?.ok) miniVersion = selfJson.version;
@@ -117,43 +268,81 @@ if (diagnostic.ok && model) {
     ["--json", "run", "--provider", "mini-swe", "--model", model, "--mode", "yolo", "--cwd", cwd, "--wait-timeout", "180s", prompt],
     { timeout: 200_000 },
   );
-  const parsed = parseJson(runResult.stdout);
-  const id = parsed?.id ?? parsed?.agentId ?? parsed?.agent?.id ?? (typeof parsed === "string" ? parsed : undefined);
-  results.push(scenario("open-turn-tool-submission", runResult.ok && Boolean(id) ? "passed" : "failed", runResult.stdout || runResult.stderr));
-  if (id) {
-    const logs = run("paseo", ["--json", "logs", id]);
-    results.push(scenario("list-search", logs.ok && /ACCEPTANCE_TOKEN_5112/.test(logs.stdout) ? "passed" : "failed", logs.stdout || logs.stderr));
-    const archive = run("paseo", ["--json", "archive", id]);
-    results.push(scenario("archive", archive.ok ? "passed" : "failed", archive.stdout || archive.stderr));
-  } else {
-    results.push(scenario("archive", "failed", "no agent id returned by paseo run"));
+  const parsedRun = parseJson(runResult.stdout);
+  const id = extractAgentId(parsedRun);
+  let logs = { ok: false, stdout: "", stderr: "no agent id returned by paseo run" };
+  if (runResult.ok && id) {
+    logs = run("paseo", ["--json", "logs", id]);
   }
+  const evidenceMissing = runResult.ok && id ? (logs.ok ? inspectRunEvidence(logs.stdout) : ["readable logs"]) : ["agent id from paseo run"];
+  const openTurnOk = runResult.ok && Boolean(id) && logs.ok && evidenceMissing.length === 0;
+  const openTurnEvidence = openTurnOk
+    ? logs.stdout
+    : `${runResult.stdout || runResult.stderr}\n${logs.stdout || logs.stderr}\nmissing: ${evidenceMissing.join(", ")}`;
+  recordScenario("open-turn-tool-submission", openTurnOk ? "passed" : "failed", openTurnEvidence);
+
+  if (id) {
+    const listing = run("paseo", ["--json", "ls", "--global"]);
+    const entries = listingEntries(parseJson(listing.stdout));
+    const matches = entries === undefined ? 0 : entries.filter((entry) => listingEntryId(entry) === id).length;
+    const listOk = listing.ok && entries !== undefined && matches === 1;
+    recordScenario(
+      "list-search",
+      listOk ? "passed" : "failed",
+      `${listing.stdout || listing.stderr}\nentries matching ${id}: ${matches} (expected exactly 1)`,
+    );
+
+    const archive = run("paseo", ["--json", "archive", id]);
+    const afterArchive = run("paseo", ["--json", "ls", "--global"]);
+    const afterEntries = listingEntries(parseJson(afterArchive.stdout));
+    const remaining = afterEntries === undefined ? -1 : afterEntries.filter((entry) => listingEntryId(entry) === id).length;
+    const archiveOk = archive.ok && afterArchive.ok && afterEntries !== undefined && remaining === 0;
+    recordScenario(
+      "archive",
+      archiveOk ? "passed" : "failed",
+      `${archive.stdout || archive.stderr}\n${afterArchive.stdout || afterArchive.stderr}\nentries after archive: ${remaining} (expected 0)`,
+    );
+  } else {
+    recordScenario("list-search", "failed", "no agent id returned by paseo run");
+    recordScenario("archive", "failed", "no agent id returned by paseo run");
+  }
+
   const imageRun = run(
     "paseo",
     ["--json", "run", "--provider", "mini-swe", "--model", model, "--mode", "yolo", "--cwd", cwd, "--wait-timeout", "180s", "--image", imagePath, "Describe the attached image marker."],
     { timeout: 200_000 },
   );
-  results.push(scenario("image", imageRun.ok ? "passed" : "failed", imageRun.stdout || imageRun.stderr));
+  const imageId = extractAgentId(parseJson(imageRun.stdout));
+  recordScenario("image", imageRun.ok && Boolean(imageId) ? "passed" : "failed", imageRun.stdout || imageRun.stderr);
 } else {
-  results.push(scenario("open-turn-tool-submission", "failed", !diagnostic.ok ? diagnostic.stdout || diagnostic.stderr : "no model id; pass --model or configure MSWEA_MODEL_NAME/MINI_SWE_MODELS"));
+  recordScenario("open-turn-tool-submission", "failed", !diagnostic.ok ? diagnostic.stdout || diagnostic.stderr : "no model id; pass --model or configure MSWEA_MODEL_NAME/MINI_SWE_MODELS");
 }
 
-for (const name of SCENARIOS) {
-  if (!results.some((entry) => entry.name === name)) {
-    results.push(scenario(name, "not_run", "requires interactive daemon control not exposed by this harness; verify manually or extend the daemon transport"));
+for (const name of AUTOMATED_SCENARIOS) {
+  if (!scenarioMap.has(name)) {
+    recordScenario(name, "failed", "prerequisite probe or run failed before this scenario could be observed");
   }
 }
 
+const results = AUTOMATED_SCENARIOS.map((name) => scenarioMap.get(name));
+const status = results.some((entry) => entry.status === "failed") ? "failed" : "passed";
 const report = {
   paseoVersion,
   miniVersion,
   model,
   startedAt,
   endedAt: new Date().toISOString(),
+  status,
   scenarios: results,
+  manualPending: MANUAL_SCENARIOS,
 };
+const reportErrors = validateSchema(report, REPORT_SCHEMA);
+if (SCENARIO_NAMES.size !== AUTOMATED_SCENARIOS.length) reportErrors.push("automated scenario names are not unique");
+if (reportErrors.length > 0) {
+  process.stderr.write(`Live acceptance report failed schema validation:\n${reportErrors.join("\n")}\n`);
+  process.exit(1);
+}
 mkdirSync(dirname(reportPath), { recursive: true });
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
 process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-const failed = results.some((entry) => entry.status === "failed");
-process.exit(failed ? 1 : 0);
+process.exit(status === "passed" ? 0 : 1);

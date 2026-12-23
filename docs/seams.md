@@ -40,7 +40,7 @@ symbol, field or signature changes.
 | `session.archive` / `session.unarchive` | `server/provider.ts` → `server/internal/store.ts` (`archiveSession`) | `test/store.test.mjs`, `test/session.test.mjs` |
 | `session.can_stop_runtime` | `server/internal/session.ts` (`canStopRuntime`) | `test/session.test.mjs` |
 | `session.close` / connection `close` | `server/internal/session.ts` (`close`), `server/provider.ts` (`close`) | `test/session.test.mjs` |
-| `request.cancel` | `server/provider.ts` (`controllersByRequest`), `server/internal/session.ts` (`cancelRequest`) | `test/provider.test.mjs` |
+| `request.cancel` | `server/provider.ts` (`controllersByRequest` catalog probe abort) | `test/provider.test.mjs` |
 | `timeline.item` renderers | `server/internal/timeline.ts`, `client/submission.tsx`, `index.client.tsx` | `test/timeline.test.mjs`, `test/client-submission.test.mjs` |
 | `session.persistence` v2 | `server/internal/store.ts`, `server/internal/replay.ts` | `test/store.test.mjs`, `test/replay.test.mjs`, `test/session.test.mjs` |
 | `session.usage` / `session.metrics` | `server/internal/session.ts`, `server/internal/timeline.ts` | `test/timeline.test.mjs`, `test/session.test.mjs` |

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { listSessions, readStoredSession } from "../server/internal/store.ts";
 import {
   ALL_CAPABILITIES,
   FAKE_BRIDGE,
@@ -438,6 +439,10 @@ test("metrics and permission events are withheld when their capability is not ne
   assert.equal(ctx.events.some((event) => event.type === "session.metrics"), false);
   assert.equal(ctx.events.some((event) => event.type === "session.permission"), false);
   assert.equal(ctx.events.some((event) => event.type === "session.permission_resolved"), false);
+  assert.equal(
+    ctx.events.some((event) => event.type === "timeline.item" && event.item.type === "plugin"),
+    false,
+  );
 });
 
 test("commands: /compact, /status, unknown command, full refusal and output-schema refusal", async () => {
@@ -659,4 +664,128 @@ test("launch wrap is passed to the bridge process", async () => {
   assert.ok(events.some((event) => event.type === "session.ready"));
   const invocation = JSON.parse(readFileSync(recordPath, "utf8"));
   assert.deepEqual(invocation, [process.execPath, FAKE_BRIDGE]);
+});
+
+test("provider launch environment reaches the bridge and is redacted", async () => {
+  const sentinel = "sk-launch-only-SENTINEL-778899";
+  const { events } = await setup({
+    launchEnvExtra: { MINI_SWE_ONLY_SECRET: sentinel },
+    env: { FAKE_ECHO_ENV_NAME: "MINI_SWE_ONLY_SECRET" },
+  });
+  const notice = events.find((event) => event.type === "session.notice" && event.notice.title === "Env check");
+  assert.ok(notice, "fake bridge should echo the launch-only env variable");
+  assert.match(notice.notice.description, /\[redacted\]/u);
+  assert.equal(JSON.stringify(events).includes(sentinel), false);
+});
+
+test("archiving an open session stays archived across later live persistence writes", async () => {
+  const { connection, events, cwd } = await setup();
+  await runTurn(connection, events, "archive me", "c1");
+  const persistence = eventsOf(events, "session.persistence").at(-1).persistence;
+  await connection.send({ type: "session.archive", requestId: "archive-live", persistence });
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "archive-live");
+  assert.equal((await listSessions(undefined, cwd)).length, 0);
+  await connection.send({
+    type: "session.configure",
+    requestId: "cfg-after-archive",
+    sessionId: "s1",
+    changes: { providerOptions: { costLimit: "10" } },
+  });
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "cfg-after-archive");
+  assert.equal((await listSessions(undefined, cwd)).length, 0);
+  await connection.send({ type: "session.unarchive", requestId: "unarchive-live", persistence });
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "unarchive-live");
+  const rows = await listSessions(undefined, cwd);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].persistence.data.sessionId, "s1");
+});
+
+test("archive and a concurrently dispatched configure cannot resurrect a stale unarchived record", async () => {
+  const { connection, events, cwd } = await setup();
+  await runTurn(connection, events, "archive race", "c1");
+  const persistence = eventsOf(events, "session.persistence").at(-1).persistence;
+  await Promise.all([
+    connection.send({ type: "session.archive", requestId: "archive-concurrent", persistence }),
+    connection.send({
+      type: "session.configure",
+      requestId: "cfg-concurrent",
+      sessionId: "s1",
+      changes: { providerOptions: { costLimit: "10" } },
+    }),
+  ]);
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "archive-concurrent");
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "cfg-concurrent");
+  const stored = await readStoredSession("s1");
+  assert.equal(stored.archived, true);
+  assert.equal((await listSessions(undefined, cwd)).length, 0);
+});
+
+test("request.cancel never desyncs an already-sent configure from the bridge", async () => {
+  const { connection, events } = await setup({ env: { FAKE_DELAY_CONFIGURE_MS: "400" } });
+  const configBefore = eventsOf(events, "session.config").at(-1).config;
+  const configurePending = connection.send({
+    type: "session.configure",
+    requestId: "cfg-cancelled",
+    sessionId: "s1",
+    changes: { providerOptions: { costLimit: "10" } },
+  });
+  await sleep(20);
+  await connection.send({ type: "request.cancel", requestId: "cfg-cancelled" });
+  await configurePending;
+  await waitForEvent(events, "request.completed", (event) => event.requestId === "cfg-cancelled");
+  assert.notEqual(configBefore.providerOptions.costLimit, "10");
+  assert.equal(eventsOf(events, "session.config").at(-1).config.providerOptions.costLimit, "10");
+});
+
+test("steer with clearPendingPermissions denies the pending card and is accepted", async () => {
+  const { connection, events, recordFile } = await setup({ env: { FAKE_PERMISSION: "1" }, config: { mode: "confirm" } });
+  await connection.send(messagePrompt("ask first", "c1"));
+  const permission = await waitForEvent(events, "session.permission");
+  await connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "c-steer-clear",
+      delivery: "steer",
+      clearPendingPermissions: true,
+      input: { type: "message", content: [{ type: "text", text: "steer now" }] },
+    },
+  });
+  const steerResult = await waitForEvent(events, "session.prompt_result", (event) => event.clientMessageId === "c-steer-clear");
+  assert.equal(steerResult.result.type, "steer");
+  await waitForEvent(events, "session.permission_resolved", (event) => event.permissionId === permission.request.id);
+  await waitForEvent(events, "session.turn", (event) => event.state === "completed");
+  await waitFor(() => recorded(recordFile).some((frame) => frame.t === "approval" && frame.id === permission.request.id), {
+    label: "approval frame recorded",
+  });
+  const approval = recorded(recordFile).find((frame) => frame.t === "approval" && frame.id === permission.request.id);
+  assert.equal(approval.allow, false);
+  assert.match(approval.message, /steering message/u);
+  assert.ok(recorded(recordFile).some((frame) => frame.t === "steer" && frame.text === "steer now"));
+});
+
+test("unapplied steers run in arrival order as silent continuation turns without duplicate rows", async () => {
+  const { connection, events, recordFile } = await setup({
+    env: { FAKE_UNAPPLIED_STEERS: "first correction|second correction" },
+  });
+  await connection.send(messagePrompt("main task", "c1"));
+  await waitFor(
+    () => events.filter((event) => event.type === "session.turn" && event.state === "completed").length === 3,
+    { label: "three completed turns" },
+  );
+  const results = eventsOf(events, "session.prompt_result");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].clientMessageId, "c1");
+  const userRows = eventsOf(events, "timeline.item")
+    .map((event) => event.item)
+    .filter((item) => item.type === "user_message");
+  assert.deepEqual(userRows.map((item) => item.text), ["main task"]);
+  await waitFor(
+    () =>
+      recorded(recordFile)
+        .filter((frame) => frame.t === "prompt")
+        .map((frame) => frame.text)
+        .join("|") === "main task|first correction|second correction",
+    { label: "prompt frames in arrival order" },
+  );
 });

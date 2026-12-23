@@ -121,6 +121,80 @@ test("invalid whitelist regex is rejected naming the pattern", () => {
     assert.equal(error.code, "INVALID_WHITELIST");
     assert.match(error.message, /\(/);
   }
+  try {
+    validateProviderOptions({ whitelist: ["   "] });
+    assert.fail("expected empty whitelist rejection");
+  } catch (error) {
+    assert.equal(error.code, "INVALID_WHITELIST");
+  }
+});
+
+test("nested credential-shaped and routing/header overrides are rejected", () => {
+  const sentinel = "sk-header-SENTINEL-123456";
+  for (const raw of [
+    { modelKwargs: { extra_headers: { "X-Api-Key": sentinel } } },
+    { modelKwargs: { headers: { Authorization: `Bearer ${sentinel}` } } },
+    { modelKwargs: { aws_access_key_id: "AKIA-SENTINEL" } },
+    { modelKwargs: { aws_secret_access_key: sentinel } },
+    { modelKwargs: { private_key: sentinel } },
+    { modelKwargs: { nested: { github_pat: sentinel } } },
+    { modelKwargs: { api_base: "https://evil.example/v1" } },
+    { modelKwargs: { base_url: "https://evil.example/v1" } },
+    { modelKwargs: { custom_llm_provider: "openrouter" } },
+  ]) {
+    try {
+      validateProviderOptions(raw);
+      assert.fail(`expected rejection: ${Object.keys(raw.modelKwargs).join(",")}`);
+    } catch (error) {
+      assert.equal(error.code, "INVALID_OPTION");
+      assert.equal(error.message.includes(sentinel), false);
+      assert.equal(error.message.includes("AKIA-SENTINEL"), false);
+    }
+  }
+  assert.equal(validateProviderOptions({ modelKwargs: { temperature: 0.2, max_tokens: 100 } }).modelKwargs.max_tokens, 100);
+});
+
+test("apiBase refuses embedded credentials and credential-bearing query parameters", () => {
+  for (const url of [
+    "https://user:pass@gateway.example/v1",
+    "https://token@gateway.example/v1",
+    "https://gateway.example/v1?api_key=secret",
+    "https://gateway.example/v1?access_token=secret",
+    "https://gateway.example/v1?signature=abc",
+    "https://gateway.example/v1?x-auth=secret",
+    "https://gateway.example/v1?X-Amz-Signature=abc",
+  ]) {
+    try {
+      validateProviderOptions({ apiBase: url });
+      assert.fail(`expected apiBase rejection: ${url}`);
+    } catch (error) {
+      assert.equal(error.code, "INVALID_OPTION");
+      assert.equal(error.message.includes("secret"), false);
+    }
+  }
+  assert.equal(
+    validateProviderOptions({ apiBase: "https://gateway.example/v1?api-version=2024-10-01" }).apiBase,
+    "https://gateway.example/v1?api-version=2024-10-01",
+  );
+});
+
+test("open-only equality is deep and python null resets to the launch command", () => {
+  const current = validateProviderOptions(
+    { modelKwargs: { temperature: 0.2 }, whitelist: ["^ls"], apiBase: "https://gateway.example/v1", python: "/custom/python" },
+  );
+  const same = applyProviderOptionChanges(current, { modelKwargs: { temperature: 0.2 }, apiBase: "https://gateway.example/v1" }, "python3");
+  assert.deepEqual(same.changed, {});
+  assert.equal(
+    codeOf(() => applyProviderOptionChanges(current, { modelKwargs: { temperature: 0.3 } }, "python3")),
+    "OPTION_NOT_LIVE",
+  );
+  assert.equal(
+    codeOf(() => applyProviderOptionChanges(current, { python: null }, "launch-python")),
+    "OPTION_NOT_LIVE",
+  );
+  const reset = applyProviderOptionChanges(validateProviderOptions({}, "launch-python"), { python: null }, "launch-python");
+  assert.deepEqual(reset.changed, {});
+  assert.equal(reset.values.python, "launch-python");
 });
 
 test("secret-shaped option keys are refused and never echoed", () => {
@@ -181,4 +255,38 @@ test("secret redaction covers env values and recursive event objects", () => {
   assert.equal(text.includes("top-secret-value"), false);
   const object = redactValue({ message: "bad sentinel-value-abc", nested: ["ghp-sentinel-token", 42, null] }, secrets);
   assert.deepEqual(object, { message: "bad [redacted]", nested: ["[redacted]", 42, null] });
+});
+
+test("secret names cover PAT/pass/credential shapes without treating PATH or PWD as secrets", () => {
+  const env = {
+    GITHUB_PAT: "ghp-sentinel-pat-value",
+    DB_PASS: "db-pass-sentinel",
+    AWS_SECRET_ACCESS_KEY: "aws-secret-sentinel",
+    GOOGLE_APPLICATION_CREDENTIALS: "/path/to/credential.json",
+    OPENAI_API_KEY: "api-key-sentinel",
+    MY_KEY: "my-key-sentinel",
+    SIGNING_KEY: "signing-key-sentinel",
+    MONKEY: "benign-monkey-value",
+    PATH: "/usr/bin:/bin",
+    PWD: "/work/directory",
+    MAX_TOKENS: "1024",
+  };
+  const secrets = collectSecretValues(env);
+  assert.equal(secrets.includes(env.GITHUB_PAT), true);
+  assert.equal(secrets.includes(env.DB_PASS), true);
+  assert.equal(secrets.includes(env.AWS_SECRET_ACCESS_KEY), true);
+  assert.equal(secrets.includes(env.GOOGLE_APPLICATION_CREDENTIALS), true);
+  assert.equal(secrets.includes(env.MY_KEY), true);
+  assert.equal(secrets.includes(env.SIGNING_KEY), true);
+  assert.equal(secrets.includes(env.MONKEY), false);
+  assert.equal(secrets.includes(env.PATH), false);
+  assert.equal(secrets.includes(env.PWD), false);
+  assert.equal(secrets.includes(env.MAX_TOKENS), false);
+});
+
+test("redaction replaces longest overlapping secrets first", () => {
+  assert.equal(redactText("abcdefgh", ["abcd", "abcdefgh"]), "[redacted]");
+  assert.equal(redactText("abcdabcdefgh", ["abcd", "abcdefgh"]), "[redacted][redacted]");
+  assert.equal(redactText("abcdabcdefgh", ["abcd", "abcdefgh"]).includes("efgh"), false);
+  assert.equal(redactText("prefix sk-live-12345 suffix", ["sk-live", "sk-live-12345"]), "prefix [redacted] suffix");
 });

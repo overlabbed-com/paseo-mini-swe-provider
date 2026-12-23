@@ -36,10 +36,15 @@ gateway model:
 MINI_SWE_PYTHON=$PWD/.venv/bin/python PASEO_LIVE_ACCEPTANCE=1 node test/live/acceptance.mjs
 ```
 
-It writes a JSON report with the Paseo version, mini version, model id, timestamps and
-per-scenario results, and exits non-zero if any supported scenario fails. A release is
-not called deployed until the report is recorded under
-`openspec/changes/build-paseo-mini-swe-provider/artifacts/live-acceptance.json` and:
+It writes a JSON report with the Paseo version, mini version, model id, timestamps,
+overall status, six automated scenario results and the seven-item `manualPending`
+checklist. The harness exits nonzero if any automated scenario fails and zero only when
+all six automated scenarios pass. The manual checklist (permission allow/deny, steer,
+interrupt, configure, persistence replay, rewind, compaction/metrics) is not covered by
+this CLI transport and must be confirmed by hand before release. A release is not called
+deployed until the report is recorded under
+`openspec/changes/build-paseo-mini-swe-provider/artifacts/live-acceptance.json`, every
+automated scenario passes, the manual checklist is checked off, and:
 
 - `paseo plugin ls` shows `mini-swe-provider` running;
 - `paseo provider diagnostic mini-swe` reports Ready with mini 3.1.0;

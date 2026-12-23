@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -66,6 +67,45 @@ class RepoMapTests(unittest.TestCase):
         self.assertIn("MAP TEXT", block)
         self.assertEqual(prompts.first_task_text("", "/repo", "task"), "task")
         self.assertIn("\n---\n\ntask", prompts.first_task_text("MAP", "/repo", "task"))
+
+    def test_symlinks_fifos_and_devices_are_skipped(self) -> None:
+        root = self.make_tree()
+        outside = tempfile.mkdtemp(prefix="repo-map-outside-")
+        secret_marker = "OUTSIDE_SYMLINK_SECRET_MARKER"
+        outside_py = os.path.join(outside, "secret.py")
+        with open(outside_py, "w", encoding="utf-8") as handle:
+            handle.write(
+                f"OUTSIDE_SYMLINK_SECRET = '{secret_marker}'\n"
+                + "def leaked_secret_function():\n    return 1\n" * 10
+            )
+        os.symlink(outside_py, os.path.join(root, "linked.py"))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(root, "fifo.py"))
+        if os.path.exists("/dev/zero"):
+            os.symlink("/dev/zero", os.path.join(root, "zero.py"))
+        started = time.monotonic()
+        text = repo_map(root)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5, f"repo_map blocked for {elapsed:.2f}s")
+        self.assertIn("a.py", text)
+        self.assertNotIn("linked.py", text)
+        self.assertNotIn("fifo.py", text)
+        self.assertNotIn("zero.py", text)
+        self.assertNotIn(secret_marker, text)
+        self.assertNotIn("leaked_secret_function", text)
+
+    def test_symlinked_package_json_is_not_read(self) -> None:
+        root = self.make_tree()
+        outside = tempfile.mkdtemp(prefix="repo-map-pkg-outside-")
+        outside_pkg = os.path.join(outside, "package.json")
+        with open(outside_pkg, "w", encoding="utf-8") as handle:
+            handle.write('{"scripts":{"leaked":"echo secret-outside-script"}}')
+        os.unlink(os.path.join(root, "package.json"))
+        os.symlink(outside_pkg, os.path.join(root, "package.json"))
+        text = repo_map(root)
+        self.assertIn("a.py", text)
+        self.assertNotIn("npm run leaked", text)
+        self.assertNotIn("secret-outside-script", text)
 
 
 def repo_map_block_for_small_test(root: str) -> str:

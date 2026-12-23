@@ -1,4 +1,5 @@
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { isDeepStrictEqual } from "node:util";
 import { BridgeError } from "./errors.ts";
 
 export type ProviderOptionValues = {
@@ -95,23 +96,42 @@ export function defaultOptionValues(launchCommand = "python3"): ProviderOptionVa
 
 /** Secret-shaped keys are refused before any value is echoed. */
 export function isSecretKey(key: string): boolean {
-  const lower = key.toLowerCase();
+  return isSecretName(key);
+}
+
+/** Shared credential-shaped name detector for option keys and environment names. */
+function isSecretName(name: string): boolean {
+  const lower = name.toLowerCase();
+  const normalized = lower.replace(/[^a-z0-9]/g, "");
   if (
-    lower === "apikey" ||
-    lower === "api_key" ||
-    lower === "api-key" ||
-    lower === "openai_api_key" ||
-    lower === "openai-api-key" ||
-    lower === "authorization" ||
-    lower === "password" ||
-    lower === "secret" ||
-    lower === "token" ||
-    lower === "access_token" ||
-    lower === "refresh_token"
+    normalized.includes("apikey") ||
+    normalized.includes("secret") ||
+    normalized.includes("password") ||
+    normalized.includes("passwd") ||
+    normalized.includes("passphrase") ||
+    normalized.includes("credential") ||
+    normalized.includes("privatekey") ||
+    normalized.includes("accesskey") ||
+    normalized.includes("authorization") ||
+    normalized.includes("bearer")
   ) {
     return true;
   }
-  return /(^|_)(api_?key|password|secret|access_token|refresh_token)$/.test(lower);
+  if (normalized.endsWith("token")) return true;
+  return /(^|_)(?:pat|pass|key)$/i.test(lower) || /_pwd$/i.test(lower);
+}
+
+/** Routing/header overrides that would bypass the gateway guard or smuggle credentials. */
+function isRoutingOverrideKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return new Set([
+    "apibase",
+    "baseurl",
+    "apiurl",
+    "customllmprovider",
+    "extraheaders",
+    "headers",
+  ]).has(normalized);
 }
 
 function optionError(name: string, message: string): BridgeError {
@@ -139,8 +159,8 @@ function checkNoSecretKeys(value: unknown, path: string): void {
   }
   if (!isPlainObject(value)) return;
   for (const [key, entry] of Object.entries(value)) {
-    if (isSecretKey(key)) {
-      throw new BridgeError(`Invalid option ${path}.${key}: credentials are not accepted in options`, "INVALID_OPTION");
+    if (isSecretKey(key) || isRoutingOverrideKey(key)) {
+      throw new BridgeError(`Invalid option ${path}.${key}: credentials and routing/header overrides are not accepted in options`, "INVALID_OPTION");
     }
     checkNoSecretKeys(entry, `${path}.${key}`);
   }
@@ -151,6 +171,9 @@ function compileWhitelist(name: string, value: unknown): string[] {
     throw optionError(name, "must be an array of regular-expression strings");
   }
   for (const pattern of value) {
+    if (pattern.trim() === "") {
+      throw new BridgeError(`Invalid whitelist pattern ${JSON.stringify(pattern)}: pattern must not be empty`, "INVALID_WHITELIST");
+    }
     try {
       new RegExp(pattern);
     } catch (error) {
@@ -178,6 +201,15 @@ function validateOne(key: string, raw: unknown): unknown {
       throw optionError(key, "must be an http(s) URL");
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw optionError(key, "must be an http(s) URL");
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw optionError(key, "must not include credentials in the URL");
+    }
+    for (const [name] of parsed.searchParams) {
+      const normalizedName = name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      if (isSecretKey(name) || /(^|_)(?:sig|signature|auth)$/u.test(normalizedName)) {
+        throw optionError(key, "must not include credentials in the query string");
+      }
+    }
     return raw;
   }
   if (key === "modelKwargs") {
@@ -292,6 +324,7 @@ export interface ConfigureResult {
 export function applyProviderOptionChanges(
   current: ProviderOptionValues,
   rawChanges: unknown,
+  launchCommand = "python3",
 ): { values: ProviderOptionValues; changed: Record<string, unknown> } {
   const next = structuredClone(current);
   const nextRecord = next as unknown as Record<string, unknown>;
@@ -305,10 +338,10 @@ export function applyProviderOptionChanges(
     if (!KNOWN_KEY_SET.has(key)) throw optionError(key, "unknown option");
     const isLive = LIVE_KEY_SET.has(key);
     if (!isLive && !OPEN_ONLY_KEY_SET.has(key)) throw optionError(key, "unknown option");
-    const value = rawValue === null ? defaultOptionValues(current.python)[key as ProviderOptionKey] : rawValue;
+    const value = rawValue === null ? defaultOptionValues(launchCommand)[key as ProviderOptionKey] : rawValue;
     const validated = validateOne(key, value);
     if (!isLive) {
-      if (validated !== current[key as ProviderOptionKey]) {
+      if (!isDeepStrictEqual(validated, current[key as ProviderOptionKey])) {
         throw new BridgeError(
           `Option ${key} can only be changed when opening a session`,
           "OPTION_NOT_LIVE",
@@ -316,7 +349,7 @@ export function applyProviderOptionChanges(
       }
       continue;
     }
-    if (validated !== current[key as ProviderOptionKey]) changed[key] = validated;
+    if (!isDeepStrictEqual(validated, current[key as ProviderOptionKey])) changed[key] = validated;
     nextRecord[key] = validated;
   }
   return { values: next, changed };
@@ -332,16 +365,16 @@ export function collectSecretValues(env: Readonly<Record<string, string>> | unde
   const secrets: string[] = [];
   if (env === undefined) return secrets;
   for (const [key, value] of Object.entries(env)) {
-    if (typeof value === "string" && value.length >= 4 && /(KEY|TOKEN|SECRET|PASSWORD)$/i.test(key) && !secrets.includes(value)) {
+    if (typeof value === "string" && value.length >= 4 && isSecretName(key) && !secrets.includes(value)) {
       secrets.push(value);
     }
   }
-  return secrets;
+  return secrets.sort((left, right) => right.length - left.length);
 }
 
 export function redactText(text: string, secrets: readonly string[]): string {
   let out = text;
-  for (const secret of secrets) {
+  for (const secret of [...new Set(secrets)].filter((item) => item !== "").sort((left, right) => right.length - left.length)) {
     if (secret !== "" && out.includes(secret)) out = out.split(secret).join("[redacted]");
   }
   return out;

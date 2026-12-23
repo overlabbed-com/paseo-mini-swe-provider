@@ -18,6 +18,8 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "README.md",
+    "THIRD-PARTY-NOTICES.md",
+    "docs/",
     "icon.svg",
     "index.server.ts",
     "index.client.tsx",

@@ -4,6 +4,7 @@ import type {
   ProviderCommand,
   ProviderConfigChanges,
   ProviderConfigState,
+  ProviderError,
   ProviderEvent,
   ProviderMetric,
   ProviderPersistence,
@@ -30,6 +31,7 @@ import {
   collectSecretValues,
   committedProviderOptions,
   defaultOptionValues,
+  redactText,
   redactValue,
   validateProviderOptions,
   type ProviderOptionValues,
@@ -152,6 +154,7 @@ export class Session {
   private readonly deps: SessionDeps;
   private readonly config: ProviderSessionConfig;
   private readonly capabilities: readonly string[];
+  private readonly effectiveEnv: Record<string, string>;
   private bridge: BridgeProcess | undefined;
   private closed = false;
   private closing = false;
@@ -193,19 +196,23 @@ export class Session {
     this.id = deps.sessionId;
     this.config = deps.config;
     this.capabilities = deps.capabilities;
-    this.secrets = [
-      ...new Set([
-        ...collectSecretValues(deps.config.env),
-        ...collectSecretValues(deps.launchEnv),
-      ]),
-    ];
+    this.effectiveEnv = { ...deps.launchEnv, ...deps.config.env };
+    this.secrets = [...new Set(collectSecretValues(this.effectiveEnv))];
     this.values = defaultOptionValues(deps.launchCommand);
     this.committed = committedProviderOptions(this.values);
     this.catalog = buildCatalog({ env: deps.launchEnv });
   }
 
   private get catalogEnv(): Readonly<Record<string, string>> {
-    return { ...this.config.env, ...this.deps.launchEnv };
+    return this.effectiveEnv;
+  }
+
+  redactError(error: ProviderError): ProviderError {
+    return {
+      message: redactText(error.message, this.secrets),
+      ...(error.code === undefined ? {} : { code: error.code }),
+      ...(error.diagnostic === undefined ? {} : { diagnostic: redactText(error.diagnostic, this.secrets) }),
+    };
   }
 
   private emitEvent(event: ProviderEvent): void {
@@ -269,7 +276,7 @@ export class Session {
     });
     this.bridge = await BridgeProcess.start({
       python: this.values.python,
-      env: this.config.env,
+      env: this.effectiveEnv,
       cwd: this.config.cwd,
       ...(this.deps.wrap === undefined ? {} : { wrap: this.deps.wrap }),
     });
@@ -322,7 +329,7 @@ export class Session {
       t: "open",
       requestId,
       cwd: this.config.cwd,
-      env: this.config.env,
+      env: this.effectiveEnv,
       ...(this.config.systemPrompt === undefined ? {} : { systemPrompt: this.config.systemPrompt }),
       model: this.model,
       mode: this.mode,
@@ -340,6 +347,7 @@ export class Session {
       const record: StoredSession = { ...stored, sessionId: this.id };
       for (const entry of deriveReplay(record)) {
         if (entry.kind === "item") {
+          if (entry.item.type === "plugin" && !this.capabilities.includes("timeline.plugin")) continue;
           this.emitEvent({ type: "timeline.item", sessionId: this.id, item: entry.item });
         } else {
           this.emitEvent({
@@ -476,6 +484,12 @@ export class Session {
     const steering = prompt.delivery === "steer" && this.activeTurn !== undefined;
     if (steering) {
       if (!this.bridge) throw new BridgeError("Session is not open", "CONNECTION_CLOSED");
+      if (prompt.clearPendingPermissions === true && this.pendingPermission !== undefined) {
+        this.answerPermission(this.pendingPermission.id, {
+          behavior: "deny",
+          message: "The user sent a steering message.",
+        });
+      }
       const turnId = this.activeTurn!.turnId;
       this.bridge.send({
         t: "steer",
@@ -725,11 +739,11 @@ export class Session {
     }
   }
 
-  async configure(changes: ProviderConfigChanges): Promise<void> {
+  async configure(changes: ProviderConfigChanges, requestIdOverride?: string): Promise<void> {
     if (!this.bridge || !this.ready || this.closed) throw new BridgeError("Session is not open", "CONNECTION_CLOSED");
     const nextValues = structuredClone(this.values);
     const optionChanges = changes.providerOptions ?? changes.settings ?? undefined;
-    const appliedOptions = applyProviderOptionChanges(this.values, optionChanges);
+    const appliedOptions = applyProviderOptionChanges(this.values, optionChanges, this.deps.launchCommand);
     Object.assign(nextValues, appliedOptions.values);
     let nextModel = this.model;
     let nextMode = this.mode;
@@ -764,7 +778,7 @@ export class Session {
       this.emitConfig();
       return;
     }
-    const requestId = `configure:${randomUUID()}`;
+    const requestId = requestIdOverride ?? `configure:${randomUUID()}`;
     const response = await this.requestBridge("configure", requestId, this.pendingConfigure, {
       t: "configure",
       requestId,
@@ -784,7 +798,7 @@ export class Session {
     this.emitSessionMetrics();
   }
 
-  async revert(token: JsonValue): Promise<void> {
+  async revert(token: JsonValue, requestIdOverride?: string): Promise<void> {
     if (!this.bridge || !this.ready || this.closed) throw new BridgeError("Session is not open", "CONNECTION_CLOSED");
     if (typeof token !== "object" || token === null || Array.isArray(token)) {
       throw new BridgeError("This item has no rewind point", "NO_REVERT_TOKEN");
@@ -803,7 +817,7 @@ export class Session {
     ) {
       throw new BridgeError("Cannot rewind while the session is busy", "REVERT_BUSY");
     }
-    const requestId = `rewind:${randomUUID()}`;
+    const requestId = requestIdOverride ?? `rewind:${randomUUID()}`;
     const response = await this.requestBridge("rewind", requestId, this.pendingRewind, {
       t: "rewind",
       requestId,
@@ -852,20 +866,11 @@ export class Session {
     );
   }
 
-  cancelRequest(requestId: string): void {
-    const error = new BridgeError("Request cancelled", "CANCELLED");
-    for (const map of [this.pendingConfigure, this.pendingRewind, this.pendingCompact]) {
-      const pending = map.get(requestId);
-      if (pending !== undefined) {
-        map.delete(requestId);
-        pending.reject(error);
-      }
-    }
-    const interrupt = this.pendingInterrupts.get(requestId);
-    if (interrupt !== undefined) {
-      this.pendingInterrupts.delete(requestId);
-      interrupt.reject(error);
-    }
+  setArchived(archived: boolean): boolean {
+    const previous = this.archived;
+    this.archived = archived;
+    this.updatedAt = new Date().toISOString();
+    return previous;
   }
 
   // -- bridge frames ------------------------------------------------------
@@ -1094,6 +1099,14 @@ export class Session {
         this.emitNotice(frame.severity, frame.title, frame.description);
         return;
       case "error": {
+        if (frame.code === "BRIDGE_FRAME_TOO_LARGE" && this.activeTurn !== undefined) {
+          const failure = new BridgeError(frame.message, frame.code, frame.diagnostic);
+          this.emitItem(errorItem(randomUUID(), failure.message));
+          this.failActiveTurn(failure);
+          this.emitPersistence();
+          this.emitSessionMetrics();
+          return;
+        }
         if (frame.requestId !== undefined) {
           const failure = new BridgeError(frame.message, frame.code ?? "BRIDGE_EXCEPTION", frame.diagnostic);
           if (!this.ready && (this.openRequestId === frame.requestId || this.readyResolver !== undefined)) {
@@ -1211,7 +1224,7 @@ export class Session {
       costUsd: costDelta,
     });
     const exitStatus = frame.exitStatus || this.snapshot.exitStatus || "";
-    if (exitStatus !== "") {
+    if (exitStatus !== "" && this.capabilities.includes("timeline.plugin")) {
       this.emitItem(submissionItem(active.turnId, this.snapshot.submission ?? "", exitStatus));
     }
     if (frame.state === "failed" && frame.error !== undefined) {
@@ -1254,7 +1267,7 @@ export class Session {
     this.contextWindowUsed = active.usage.contextWindowUsedTokens ?? this.contextWindowUsed;
     this.emitPersistence();
     this.emitSessionMetrics();
-    for (const steer of frame.unappliedSteers ?? []) {
+    for (const steer of [...(frame.unappliedSteers ?? [])].reverse()) {
       const images = imageInputs(steer.images);
       const prepared: PreparedPrompt = {
         modelText: steer.text || (images.length > 0 ? "(image)" : ""),

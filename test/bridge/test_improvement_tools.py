@@ -200,6 +200,21 @@ class EvaluationToolTests(unittest.TestCase):
             failed = compare_eval.compare(baseline, degrade, 0.2)
             self.assertFalse(failed["passed"], fragment)
             self.assertTrue(any(fragment in regression for regression in failed["regressions"]), failed["regressions"])
+        ignored = compare_eval.compare(
+            baseline,
+            {"passRate": 1.0, "tasks": [{**baseline["tasks"][0], "durationSeconds": 99.0}, baseline["tasks"][1]]},
+            0.2,
+            ignore_duration=True,
+        )
+        self.assertTrue(ignored["passed"], ignored)
+        self.assertTrue(ignored["ignoreDuration"])
+        still_calls = compare_eval.compare(
+            baseline,
+            {"passRate": 1.0, "tasks": [{**baseline["tasks"][0], "calls": 99}, baseline["tasks"][1]]},
+            0.2,
+            ignore_duration=True,
+        )
+        self.assertFalse(still_calls["passed"])
 
 
 if __name__ == "__main__":

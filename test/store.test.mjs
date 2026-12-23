@@ -189,3 +189,78 @@ test("title derivation uses first line and fallback", () => {
   assert.equal(titleFromText("   \n"), "mini-swe-agent session");
   assert.equal(titleFromText("x".repeat(200)).length, 120);
 });
+
+test("archive read-modify-write is serialized with an in-flight save", async () => {
+  const old = record({
+    sessionId: "race",
+    mini: { messages: [{ role: "system", content: "s" }, { role: "user", content: "old" }], cost: 0, nCalls: 0, exitStatus: "", submission: "", context: {} },
+  });
+  await saveSession(old);
+  const freshMessages = Array.from({ length: 60 }, (_, index) => ({ role: "user", content: `fresh-${index}` }));
+  const fresh = {
+    ...old,
+    title: "fresh title",
+    updatedAt: "2026-12-23T00:30:00.000Z",
+    mini: { ...old.mini, messages: freshMessages },
+    turns: [],
+  };
+  const pendingSave = saveSession(fresh);
+  const pendingArchive = archiveSession(toPersistence(old), true);
+  await Promise.all([pendingSave, pendingArchive]);
+  const archived = await readStoredSession("race");
+  assert.equal(archived.archived, true);
+  assert.equal(archived.title, "fresh title");
+  assert.equal(archived.mini.messages.length, 60);
+  assert.deepEqual(await listSessions(), []);
+  await archiveSession(toPersistence(archived), false);
+  const restored = await listSessions();
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].persistence.data.mini.messages.length, 60);
+});
+
+test("legacy v1 archive and unarchive do not duplicate or rewrite the legacy file", async () => {
+  const dir = storeDir();
+  await mkdir(dir, { recursive: true });
+  const legacy = {
+    version: 1,
+    cwd: "/legacy/archive",
+    title: "Legacy archive",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    data: {
+      messages: [
+        { role: "system", content: "s" },
+        { role: "user", content: "legacy prompt" },
+        { role: "exit", content: "done", extra: { exit_status: "Submitted", submission: "done" } },
+      ],
+      cost: 0.1,
+      nCalls: 1,
+      exitStatus: "Submitted",
+      submission: "done",
+    },
+  };
+  const legacyPath = join(dir, "legacy-archive-file.json");
+  const legacyRaw = JSON.stringify(legacy);
+  await writeFile(legacyPath, legacyRaw, "utf8");
+  const listed = await listSessions();
+  assert.equal(listed.length, 1);
+  const persistence = listed[0].persistence;
+  assert.equal(persistence.data.sessionId, "legacy-archive-file");
+  await archiveSession(persistence, true);
+  assert.deepEqual(await listSessions(), []);
+  assert.equal(await readFile(legacyPath, "utf8"), legacyRaw);
+  await archiveSession(persistence, false);
+  const restored = await listSessions();
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0].persistence.data.sessionId, "legacy-archive-file");
+  assert.equal(restored[0].persistence.data.archived, false);
+  assert.equal(await readFile(legacyPath, "utf8"), legacyRaw);
+});
+
+test("session ids with a leading dot are listed and path-safe", async () => {
+  const dot = record({ sessionId: ".hidden-id", title: "Hidden id" });
+  await saveSession(dot);
+  assert.equal(filenameFor(".hidden-id").startsWith("."), false);
+  const listed = await listSessions();
+  assert.equal(listed.some((row) => row.persistence.data.sessionId === ".hidden-id"), true);
+  assert.equal((await readStoredSession(".hidden-id")).title, "Hidden id");
+});

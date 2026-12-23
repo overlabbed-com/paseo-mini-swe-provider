@@ -115,17 +115,20 @@ export function renderContentPart(part: ProviderContent, cwd?: string): string |
     const path = isAbsolute(rawPath) || cwd === undefined ? rawPath : resolve(cwd, rawPath);
     return `[uploaded file] ${fileName} (${mimeType}, ${size} bytes) at ${path}`;
   }
-  throw invalid(`Unsupported attachment type: ${String(type)}`);
+  throw invalid("Unsupported attachment type");
 }
 
 export function validateImagePart(part: Record<string, unknown>): { mimeType: string; data: string } {
   const mimeType = part.mimeType;
   const data = part.data;
   if (typeof mimeType !== "string" || !ALLOWED_IMAGE_MIME.has(mimeType)) {
-    throw invalid(`Unsupported or missing image mime type: ${String(mimeType)}`);
+    throw invalid("Unsupported or missing image mime type");
   }
   if (typeof data !== "string" || !validateBase64(data)) {
     throw invalid("Malformed image part: data must be non-empty base64");
+  }
+  if (data.length > 4_000_000) {
+    throw invalid("Image part is too large (maximum 4,000,000 base64 characters)");
   }
   return { mimeType, data };
 }

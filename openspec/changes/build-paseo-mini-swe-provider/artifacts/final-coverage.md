@@ -8,11 +8,11 @@ Recorded 2026-12-23 00:01 UTC (2026-12-22 4:01 PM Pacific) for the offline imple
 | --- | --- | --- |
 | `npm ci` | 0 | 321 packages installed; 5 moderate dev-dependency audit advisories |
 | `npm run typecheck` | 0 | no diagnostics |
-| `npm test` | 0 | 94 tests, 94 pass, 0 fail |
-| `npm run check` | 0 | typecheck + 94 Node tests + 64-row coverage + docs + gen drift + mutation selftest + 7/7 mutants killed (min 5) |
-| `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 test/bridge/run_all.py` | 0 | 46 Python tests in 69.376s, OK |
+| `npm test` | 0 | 116 tests, 116 pass, 0 fail |
+| `npm run check` | 0 | typecheck + 116 Node tests + 64-row coverage + docs + gen drift + mutation selftest + 7/7 mutants killed (min 5) |
+| `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 test/bridge/run_all.py` | 0 | 65 Python tests in 95.742s, OK |
 | `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 scripts/eval.py offline --report evals/reports/offline.json` | 0 | 5/5 offline tasks passed; report matches `evals/baselines/offline.json` |
-| `python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json` | 0 | `passed: true`, `regressions: []`, threshold 0.2 |
+| `python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json --ignore-duration` | 0 | `passed: true`, `regressions: []`, threshold 0.2, `ignoreDuration: true` |
 | `openspec validate build-paseo-mini-swe-provider --strict` | 0 | Change is valid |
 | `node test/live/acceptance.mjs` (no opt-in) | 2 | expected refusal; no report written |
 | `python3 scripts/eval.py live` (no opt-in) | 2 | expected refusal; no report written |

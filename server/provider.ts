@@ -43,10 +43,14 @@ export function createMiniSweProvider(): ProviderRegistration {
     },
     async checkForUpdates({ installedVersion, signal }: ProviderUpdateCheckContext) {
       const url = process.env.MINI_SWE_PYPI_URL || PYPI_URL;
-      const timeout = AbortSignal.timeout(10_000);
-      const combinedSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      timer.unref?.();
+      const onAbort = () => controller.abort();
+      if (signal?.aborted) controller.abort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        const response = await fetch(url, { signal: combinedSignal, headers: { accept: "application/json" } });
+        const response = await fetch(url, { signal: controller.signal, headers: { accept: "application/json" } });
         if (!response.ok) return { status: "unknown", message: `PyPI returned HTTP ${response.status}` };
         const payload = (await response.json()) as { info?: { version?: unknown } };
         const latest = payload.info?.version;
@@ -54,9 +58,20 @@ export function createMiniSweProvider(): ProviderRegistration {
           return { status: "unknown", message: "PyPI did not report a version" };
         }
         if (installedVersion !== undefined && latest === installedVersion) return { status: "current" };
+        const versionMatch = /^(\d+)\.(\d+)\./u.exec(latest);
+        if (versionMatch !== null) {
+          const major = Number(versionMatch[1]);
+          const minor = Number(versionMatch[2]);
+          if (major !== 3 || minor < 1) {
+            return { status: "unknown", message: `Latest mini-swe-agent ${latest} is outside the supported >=3.1.0,<4.0.0 range` };
+          }
+        }
         return { status: "available", versions: [latest], message: `mini-swe-agent ${latest} is available` };
       } catch (error) {
         return { status: "unknown", message: `Could not reach PyPI: ${error instanceof Error ? error.message : String(error)}` };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
       }
     },
     async update({ launch, signal, report }: ProviderUpdateContext) {
@@ -65,7 +80,7 @@ export function createMiniSweProvider(): ProviderRegistration {
       const secrets = collectSecretValues(launch.env);
       let child;
       try {
-        child = spawnProcess(launch.command, [...launch.args, "-m", "pip", "install", "-U", "mini-swe-agent"], {
+        child = spawnProcess(launch.command, [...launch.args, "-m", "pip", "install", "-U", "mini-swe-agent>=3.1.0,<4.0.0"], {
           env: { ...launch.env },
           stdio: "pipe",
         });
@@ -306,6 +321,13 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
     };
   }
 
+  function redactForInput(input: ProviderInput, error: ProviderError): ProviderError {
+    const base = redactProviderError(error);
+    const sessionId = "sessionId" in input && typeof input.sessionId === "string" ? input.sessionId : undefined;
+    const session = sessionId === undefined ? undefined : sessions.get(sessionId);
+    return session === undefined ? base : session.redactError(base);
+  }
+
   function emit(event: ProviderEvent): void {
     if (closed) return;
     let safe: unknown = event;
@@ -432,7 +454,7 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
         return;
       }
       case "session.configure":
-        await sessionOf(input.sessionId).configure(input.changes);
+        await sessionOf(input.sessionId).configure(input.changes, input.requestId);
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       case "session.revert": {
@@ -442,13 +464,32 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
             "REVERT_FILES_UNSUPPORTED",
           );
         }
-        await sessionOf(input.sessionId).revert(input.token);
+        await sessionOf(input.sessionId).revert(input.token, input.requestId);
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }
       case "session.archive":
       case "session.unarchive": {
-        await archiveSession(input.persistence, input.type === "session.archive");
+        const archived = input.type === "session.archive";
+        const persistenceData = input.persistence.data;
+        const requestedId =
+          typeof persistenceData === "object" && persistenceData !== null && !Array.isArray(persistenceData)
+            ? (persistenceData as Record<string, unknown>).sessionId
+            : undefined;
+        const liveSession = typeof requestedId === "string" ? sessions.get(requestedId) : undefined;
+        const previousArchived = liveSession?.setArchived(archived);
+        let summary;
+        try {
+          summary = await archiveSession(input.persistence, archived);
+        } catch (error) {
+          if (liveSession !== undefined && previousArchived !== undefined) liveSession.setArchived(previousArchived);
+          throw error;
+        }
+        const sessionId =
+          typeof summary.persistence.data === "object" && summary.persistence.data !== null && !Array.isArray(summary.persistence.data)
+            ? (summary.persistence.data as Record<string, unknown>).sessionId
+            : undefined;
+        if (typeof sessionId === "string") sessions.get(sessionId)?.setArchived(archived);
         emit({ type: "request.completed", requestId: input.requestId });
         return;
       }
@@ -472,7 +513,6 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
       case "request.cancel": {
         cancelledRequests.add(input.requestId);
         controllersByRequest.get(input.requestId)?.abort();
-        for (const session of sessions.values()) session.cancelRequest(input.requestId);
         return;
       }
       default:
@@ -518,7 +558,7 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
         emit({
           type: "request.failed",
           requestId: input.requestId,
-          error: redactProviderError({
+          error: redactForInput(input, {
             message: "mini-swe-agent has no workspace file snapshot, so only conversation rewind is available",
             code: "REVERT_FILES_UNSUPPORTED",
           }),
@@ -534,7 +574,7 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
             ? { message, code: "UNSUPPORTED_PROMPT" }
             : { message, code: "UNSUPPORTED_OPERATION" };
         try {
-          failForInput(input, redactProviderError(providerError));
+          failForInput(input, redactForInput(input, providerError));
         } catch (rethrow) {
           throw rethrow;
         }
@@ -543,7 +583,7 @@ function createConnection(launch: ProviderLaunch, capabilities: readonly string[
       try {
         await dispatch(input);
       } catch (error) {
-        const providerError = redactProviderError(asProviderError(error));
+        const providerError = redactForInput(input, asProviderError(error));
         if (input.type === "session.prompt") {
           emit({
             type: "session.prompt_result",

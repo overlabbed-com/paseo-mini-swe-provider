@@ -46,7 +46,7 @@ Provider-facing values are reported in `session.config.providerOptions`.
 | `modelKwargs` | `{}` | open only | Extra arguments passed through to the model constructor/LiteLLM. Secret-shaped keys are rejected. |
 | `modelClass` | `litellm` | open only | `litellm`, `litellm_textbased` or `deterministic` (tests). |
 | `costTracking` | `ignore_errors` | open only | `default` or `ignore_errors`, matching mini's cost tracking modes. |
-| `whitelist` | `[]` | yes | Regex strings; in confirm mode a matching command runs without an approval card. An invalid pattern always fails closed. |
+| `whitelist` | `[]` | yes | Regex strings matched via full match against the whole command (not a shell sandbox; shell syntax inside an approved command still runs). Applies only in `confirm` mode: a whole-command match runs without an approval card. Invalid or empty patterns are rejected. |
 | `repoMap` | `auto` | open only | `auto` pre-loads a bounded repository map with the first task; `off` disables it. |
 | `contextClass` | `compact` | open only | Context strategy: `compact`, `truncate` or `full`. |
 | `contextWindow` | unset | open only | Positive token ceiling for gateway models absent from LiteLLM's metadata registry. |
@@ -92,7 +92,7 @@ Modes:
 
 | Mode | Permission tier | Behaviour |
 | --- | --- | --- |
-| `confirm` (default) | moderate | Every command is approved per action or matches `whitelist`; a denial is returned to the model verbatim. |
+| `confirm` (default) | moderate | Every command is approved per action unless its whole command string matches a `whitelist` regex; a denial is returned to the model verbatim. The whitelist is a pattern check on the command string, not a shell sandbox. |
 | `yolo` | dangerous | Commands run without approval cards. |
 
 Thinking uses `reasoning_effort` where the engine accepts it. `MINI_SWE_THINKING` is a
@@ -125,7 +125,7 @@ fixed list; it never emits an event whose capability was not negotiated.
 | `session.revert.conversation` | Rewinds messages, turns and context state to a user-row token. |
 | `session.unarchive` | Restores an archived session to listings. |
 | `permission` | Approval cards in confirm mode, resolved on answer, interrupt and shutdown. |
-| `request.cancel` | Cancels catalog probes and pending request work by request id. |
+| `request.cancel` | Cancels in-flight catalog probes by request id. |
 | `timeline.plugin` | Renders the provider-owned submission card. |
 
 ### Unsupported capabilities
@@ -156,8 +156,10 @@ silent downgrade:
 - **Stored data:** Session history is stored under the Paseo plugin data directory
   `<PASEO_HOME or ~/.paseo>/plugin-data/mini-swe-provider/sessions` in owner-only files
   (directory `0700`, file `0600`) using path-safe names and atomic temporary-file renames.
-  Session listings contain only titles, message counts, cost and exit status. Archiving
-  hides a session from listings; it does not erase the stored record.
+  Session listings include a resumable v2 persistence snapshot — the full message history,
+  prompts, tool calls, tool outputs and submission — plus summary fields (title, message
+  count, cost and exit status). Archiving hides a session from listings without deleting
+  the stored record.
 - **Capability limits:** image-only prompts use the `(image)` placeholder; attachment
   content is rendered as text; `/compact` is unavailable under `contextClass: full`;
   conversation rewind cannot restore workspace files.

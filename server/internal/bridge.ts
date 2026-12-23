@@ -20,6 +20,8 @@ export interface BridgeLaunch {
 }
 
 let materialised: Promise<string> | undefined;
+const MAX_BRIDGE_LINE = 64 * 1024 * 1024;
+const MAX_STDERR_BUFFER = 1024 * 1024;
 
 async function materialise(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "mini-swe-provider-"));
@@ -58,20 +60,24 @@ export async function resolveBridgeScript(): Promise<string> {
 export class BridgeProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private buffer = "";
+  private stderrBuffer = "";
   private readonly frameListeners = new Set<(frame: unknown) => void>();
   private readonly exitListeners = new Set<(code: number | null) => void>();
   private readonly exitedPromise: Promise<number | null>;
   private exited = false;
   private closePromise: Promise<void> | undefined;
   private readonly secrets: string[];
+  private readonly maxSecretLength: number;
   readonly script: string;
 
   private constructor(child: ChildProcessWithoutNullStreams, script: string, secrets: string[]) {
     this.child = child;
     this.script = script;
     this.secrets = secrets;
+    this.maxSecretLength = secrets.reduce((maximum, secret) => Math.max(maximum, secret.length), 0);
     this.exitedPromise = new Promise((resolveExit) => {
       child.once("close", (code) => {
+        this.flushStderr();
         this.exited = true;
         resolveExit(code);
         for (const listener of this.exitListeners) listener(code);
@@ -81,8 +87,22 @@ export class BridgeProcess {
     child.stdout.on("data", (chunk: string) => this.receive(chunk));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
-      const text = redactText(String(chunk), this.secrets).trimEnd();
-      if (text !== "") console.log(`[mini-swe] ${text}`);
+      this.stderrBuffer += String(chunk);
+      let newline = this.stderrBuffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = this.stderrBuffer.slice(0, newline).replace(/\r$/u, "");
+        this.stderrBuffer = this.stderrBuffer.slice(newline + 1);
+        if (line !== "") console.log(`[mini-swe] ${redactText(line, this.secrets)}`);
+        newline = this.stderrBuffer.indexOf("\n");
+      }
+      const stderrLimit = Math.max(MAX_STDERR_BUFFER, this.maxSecretLength * 2);
+      if (this.stderrBuffer.length > stderrLimit) {
+        const keep = Math.max(0, this.maxSecretLength - 1);
+        const cut = this.stderrBuffer.length - keep;
+        const flush = this.stderrBuffer.slice(0, cut);
+        this.stderrBuffer = this.stderrBuffer.slice(cut);
+        if (flush !== "") console.log(`[mini-swe] ${redactText(flush, this.secrets)}`);
+      }
     });
     child.once("error", (error) => {
       console.error(`[mini-swe] bridge process error: ${redactText(error.message, this.secrets)}`);
@@ -102,6 +122,15 @@ export class BridgeProcess {
 
   get pid(): number | undefined {
     return this.child.pid;
+  }
+
+  private flushStderr(): void {
+    if (this.stderrBuffer.trim() === "") {
+      this.stderrBuffer = "";
+      return;
+    }
+    console.log(`[mini-swe] ${redactText(this.stderrBuffer.trimEnd(), this.secrets)}`);
+    this.stderrBuffer = "";
   }
 
   onFrame(listener: (frame: unknown) => void): () => void {
@@ -155,8 +184,20 @@ export class BridgeProcess {
   /** Lines that are not JSON are logged and dropped; they never kill the session. */
   private receive(chunk: string): void {
     this.buffer += chunk;
-    let index = this.buffer.indexOf("\n");
-    while (index >= 0) {
+    for (;;) {
+      const index = this.buffer.indexOf("\n");
+      if (index < 0) {
+        if (this.buffer.length > MAX_BRIDGE_LINE) {
+          this.reportOversizedFrame();
+          this.buffer = "";
+        }
+        return;
+      }
+      if (index > MAX_BRIDGE_LINE) {
+        this.reportOversizedFrame();
+        this.buffer = this.buffer.slice(index + 1);
+        continue;
+      }
       const line = this.buffer.slice(0, index).trim();
       this.buffer = this.buffer.slice(index + 1);
       if (line !== "") {
@@ -164,14 +205,24 @@ export class BridgeProcess {
         try {
           frame = JSON.parse(line);
         } catch {
-          console.warn(`[mini-swe] unparseable bridge line: ${redactText(line.slice(0, 200), this.secrets)}`);
+          console.warn(`[mini-swe] unparseable bridge line: ${redactText(line, this.secrets).slice(0, 200)}`);
           frame = undefined;
         }
         if (frame !== undefined && typeof frame === "object" && frame !== null) {
           for (const listener of this.frameListeners) listener(frame);
         }
       }
-      index = this.buffer.indexOf("\n");
+    }
+  }
+
+  private reportOversizedFrame(): void {
+    console.warn(`[mini-swe] bridge frame exceeded ${MAX_BRIDGE_LINE} bytes; dropping frame and reporting an explicit error`);
+    for (const listener of this.frameListeners) {
+      listener({
+        t: "error",
+        code: "BRIDGE_FRAME_TOO_LARGE",
+        message: `The bridge frame exceeded ${MAX_BRIDGE_LINE} bytes and was dropped; the turn cannot be trusted.`,
+      });
     }
   }
 }

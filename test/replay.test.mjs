@@ -190,3 +190,46 @@ test("repository map prefix never leaks into user rows; turns are sliced in orde
   assert.equal(events.at(-1).type, "session.turn");
   assert.equal(events.at(-1).sessionId, "s1");
 });
+
+test("denied, canceled and skipped observations replay as canceled cards, not failed executions", () => {
+  const messages = [
+    { role: "system", content: "s" },
+    { role: "user", content: "prompt" },
+    {
+      role: "assistant",
+      content: "run two",
+      tool_calls: [
+        { id: "call_ok", type: "function", function: { name: "bash", arguments: '{"command":"echo ok"}' } },
+        { id: "call_denied", type: "function", function: { name: "bash", arguments: '{"command":"touch nope"}' } },
+      ],
+      extra: { actions: [{ command: "echo ok", tool_call_id: "call_ok" }, { command: "touch nope", tool_call_id: "call_denied" }] },
+    },
+    { role: "tool", tool_call_id: "call_ok", content: "<returncode>0</returncode>", extra: { raw_output: "ok\n", returncode: 0 } },
+    {
+      role: "tool",
+      tool_call_id: "call_denied",
+      content: "The user denied this command.",
+      extra: { raw_output: "", returncode: -1, exception_info: "The user denied this command.", denied: true },
+    },
+    {
+      role: "assistant",
+      content: "run canceled",
+      tool_calls: [{ id: "call_canceled", type: "function", function: { name: "bash", arguments: '{"command":"sleep 10"}' } }],
+      extra: { actions: [{ command: "sleep 10", tool_call_id: "call_canceled" }] },
+    },
+    {
+      role: "tool",
+      tool_call_id: "call_canceled",
+      content: "The command was canceled.",
+      extra: { raw_output: "", returncode: -1, exception_info: "The command was canceled.", canceled: true },
+    },
+  ];
+  const items = replayItems(baseRecord(messages, [turn({})]));
+  const cards = Object.fromEntries(items.filter((item) => item.type === "tool_call").map((item) => [item.callId, item]));
+  assert.equal(cards.call_ok.status, "completed");
+  assert.equal(cards.call_denied.status, "canceled");
+  assert.equal(cards.call_denied.error, null);
+  assert.equal(cards.call_denied.detail.exitCode, null);
+  assert.equal(cards.call_canceled.status, "canceled");
+  assert.equal(cards.call_canceled.error, null);
+});

@@ -50,6 +50,8 @@ def classify(returncode: int, output: str) -> str:
         if re.search(r"Ran 0 tests|no tests found|# tests 0", output):
             return "no-run"
         return "survived"
+    if returncode == 124 or "MUTANT-TIMEOUT" in output:
+        return "no-run"
     if any(pattern in output for pattern in BREAKAGE_PATTERNS):
         return "no-run"
     return "killed"
@@ -92,6 +94,10 @@ def selftest() -> int:
         rc, output = run_command("sh -c 'echo SyntaxError: boom >&2; exit 2'", directory, env)
         if classify(rc, output) != "no-run":
             raise AssertionError("selftest: test-runner breakage was misclassified as a kill")
+        # Timed-out test run is not a kill.
+        rc, output = run_command("sleep 5", directory, env, timeout=0.2)
+        if rc != 124 or classify(rc, output) != "no-run":
+            raise AssertionError("selftest: timed-out mutant was misclassified as a kill")
         # Exact-once snippet check.
         target.write_text("x x\n", encoding="utf-8")
         if target.read_text(encoding="utf-8").count("x") != 2:

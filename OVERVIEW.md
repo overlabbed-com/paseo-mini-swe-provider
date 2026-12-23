@@ -19,8 +19,9 @@ environment or mini's own `.env` file, never in provider options.
 
 ## Capabilities
 
-- Models and modes: operator-configured catalog; `confirm` asks before each command (with
-  optional whitelist regexes) and `yolo` runs commands without asking.
+- Models and modes: operator-configured catalog; `confirm` asks before each command unless
+  a whitelist regex matches the whole command via full match (a command-string check, not a
+  shell sandbox), and `yolo` runs commands without asking.
 - Thinking levels: `off`, `low`, `high`, `xhigh`, `max`; default `high`, no `medium`.
 - Composer controls: cost limit, step limit, command timeout and wall-time limit.
 - Timeline: messages, reasoning, one bash card per command, error/notice rows, compaction
@@ -49,6 +50,8 @@ errors and persistence.
 
 Session history is stored under the Paseo plugin data directory
 `<PASEO_HOME or ~/.paseo>/plugin-data/mini-swe-provider/sessions` in owner-only files
-(directory `0700`, file `0600`) with path-safe names and atomic writes. Listings expose
-only titles, counts, cost and status. Archiving hides a record from listings without
-erasing it.
+(directory `0700`, file `0600`) with path-safe names and atomic writes. Session listings
+include a resumable v2 persistence snapshot containing the full message history, prompts,
+tool calls, tool outputs and submission, alongside summary fields (title, message count,
+cost and status). Archiving hides a record from listings without deleting the stored
+record.

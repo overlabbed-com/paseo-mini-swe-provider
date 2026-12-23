@@ -44,9 +44,25 @@ export async function checkDocClaims(root = scriptRoot, files) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const rootIndex = args.indexOf("--root");
-  const root = rootIndex >= 0 ? resolve(args[rootIndex + 1]) : scriptRoot;
-  const files = args.filter((arg, index) => !arg.startsWith("--") && index !== rootIndex + 1);
+  let root = scriptRoot;
+  const files = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--root") {
+      const value = args[index + 1];
+      if (!value) {
+        console.error("check-doc-claims: --root requires a path");
+        process.exit(2);
+      }
+      root = resolve(value);
+      index += 1;
+    } else if (arg.startsWith("--")) {
+      console.error(`check-doc-claims: unknown option ${arg}`);
+      process.exit(2);
+    } else {
+      files.push(arg);
+    }
+  }
   const errors = await checkDocClaims(root, files.length > 0 ? files : undefined);
   if (errors.length === 0) {
     console.log("documentation claims ok: no uncited quantified improvement claim");

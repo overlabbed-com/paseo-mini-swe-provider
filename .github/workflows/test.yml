@@ -46,6 +46,12 @@ jobs:
           MINI_SWE_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: python3 test/bridge/run_all.py
 
+      - name: Offline eval baseline
+        run: MINI_SWE_PYTHON=$PWD/.venv/bin/python python3 scripts/eval.py offline --report evals/reports/offline.json
+
+      - name: Offline eval regression gate
+        run: python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json --ignore-duration
+
       - name: Coverage matrix
         run: npm run check:coverage
 

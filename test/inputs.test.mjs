@@ -161,12 +161,16 @@ test("unknown attachment types and empty prompts are rejected", () => {
     codeOf(() => preparePrompt([{ type: "mystery_attachment", value: 1 }])),
     "INVALID_ATTACHMENT",
   );
+  let attachmentError;
   try {
-    preparePrompt([{ type: "mystery_attachment" }]);
-    assert.fail("expected invalid attachment");
+    preparePrompt([{ type: "mystery_attachment", secret: "do-not-echo" }]);
   } catch (error) {
-    assert.match(error.message, /mystery_attachment/);
+    attachmentError = error;
   }
+  assert.ok(attachmentError);
+  assert.equal(attachmentError.code, "INVALID_ATTACHMENT");
+  assert.equal(attachmentError.message.includes("mystery_attachment"), false);
+  assert.equal(attachmentError.message.includes("do-not-echo"), false);
   assert.equal(codeOf(() => preparePrompt([])), "EMPTY_PROMPT");
   assert.equal(codeOf(() => preparePrompt([{ type: "text", text: "   " }])), "EMPTY_PROMPT");
   const attachmentsInOrder = preparePrompt([

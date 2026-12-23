@@ -113,7 +113,12 @@ function actionsOf(message: Record<string, unknown>): Array<{ callId?: string; c
   return actions;
 }
 
-function observationData(message: Record<string, unknown>): { output: string; returncode: number | null; exceptionInfo?: string } {
+function observationData(message: Record<string, unknown>): {
+  output: string;
+  returncode: number | null;
+  exceptionInfo?: string;
+  notExecuted?: "denied" | "canceled" | "skipped";
+} {
   const extra = isRecord(message.extra) ? message.extra : {};
   let output = typeof extra.raw_output === "string" ? extra.raw_output : undefined;
   let returncode = typeof extra.returncode === "number" ? extra.returncode : null;
@@ -137,7 +142,20 @@ function observationData(message: Record<string, unknown>): { output: string; re
     }
   }
   const exceptionInfo = typeof extra.exception_info === "string" ? extra.exception_info : undefined;
-  return { output: output ?? "", returncode, ...(exceptionInfo === undefined ? {} : { exceptionInfo }) };
+  const notExecuted =
+    extra.denied === true
+      ? "denied"
+      : extra.canceled === true
+        ? "canceled"
+        : extra.skipped === true
+          ? "skipped"
+          : undefined;
+  return {
+    output: output ?? "",
+    returncode,
+    ...(exceptionInfo === undefined ? {} : { exceptionInfo }),
+    ...(notExecuted === undefined ? {} : { notExecuted }),
+  };
 }
 
 function isObservation(message: Record<string, unknown>): boolean {
@@ -254,7 +272,7 @@ function normalizeTurn(
       const action = pending.splice(index, 1)[0];
       const callId = callIdFromMessage ?? action?.callId ?? `replay-${turn.turnId}-${msgIndex}`;
       const data = observationData(message);
-      const status = data.returncode === 0 ? "completed" : "failed";
+      const status = data.notExecuted !== undefined ? "canceled" : data.returncode === 0 ? "completed" : "failed";
       entries.push({
         kind: "item",
         item: toolItem({
@@ -263,7 +281,7 @@ function normalizeTurn(
           cwd: record.cwd,
           status,
           output: data.output,
-          exitCode: data.returncode,
+          exitCode: status === "canceled" ? null : data.returncode,
           ...(status === "failed" ? { error: data.exceptionInfo ?? "command failed" } : {}),
         }),
       });

@@ -98,25 +98,54 @@ def selftest() -> int:
     return 0 if info["ok"] else 1
 
 
+# Shared credential-name detector; mirror of isSecretName in
+# server/internal/options.ts (keep both in lockstep). Rules:
+#   - normalized name contains apikey/secret/password/passwd/passphrase/
+#     credential/privatekey/accesskey/authorization/bearer
+#   - normalized name ends with token (but not MAX_TOKENS)
+#   - name ends with boundary token pat/pass/key, or _pwd
+# Benign PATH, PWD, HOME, MONKEY and MAX_TOKENS are intentionally excluded.
+SECRET_NAME_WORDS = (
+    "apikey",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "privatekey",
+    "accesskey",
+    "authorization",
+    "bearer",
+)
+SECRET_NAME_BOUNDARY = re.compile(r"(^|_)(?:pat|pass|key)$", re.IGNORECASE)
+
+
+def is_secret_name(name: Any) -> bool:
+    lower = str(name).lower()
+    normalized = re.sub(r"[^a-z0-9]", "", lower)
+    if any(word in normalized for word in SECRET_NAME_WORDS):
+        return True
+    if normalized.endswith("token"):
+        return True
+    return bool(SECRET_NAME_BOUNDARY.search(lower)) or lower.endswith("_pwd")
+
+
 def collect_secrets(env: Any) -> list[str]:
     secrets: list[str] = []
     if not isinstance(env, dict):
         return secrets
     for key, value in env.items():
-        if (
-            isinstance(value, str)
-            and len(value) >= 4
-            and re.search(r"(KEY|TOKEN|SECRET|PASSWORD)$", str(key), re.IGNORECASE)
-        ):
-            if value not in secrets:
-                secrets.append(value)
-    return secrets
+        if isinstance(value, str) and len(value) >= 4 and is_secret_name(key) and value not in secrets:
+            secrets.append(value)
+    # Longest first, mirroring collectSecretValues in server/internal/options.ts.
+    return sorted(secrets, key=len, reverse=True)
 
 
 def redact_text(text: str, secrets: list[str]) -> str:
     result = text
-    for secret in secrets:
-        if secret and secret in result:
+    # Longest first so overlapping secrets (e.g. "abcd" and "abcdefgh") never leave fragments.
+    for secret in sorted({item for item in secrets if item}, key=len, reverse=True):
+        if secret in result:
             result = result.replace(secret, "[redacted]")
     return result
 
@@ -138,7 +167,10 @@ class Bridge:
         self.adapter: Any = None
         self.commands: queue.Queue[dict[str, Any]] = queue.Queue()
         self.abort = threading.Event()
+        self.turn_lock = threading.Lock()
         self.active_turn_id: str | None = None
+        self.pending_turn_id: str | None = None
+        self.pending_canceled = False
         self.current_turn_id: str | None = None
         self.closed = False
         self.config: dict[str, Any] = {}
@@ -173,12 +205,15 @@ class Bridge:
         if kind == "open":
             self.open(frame)
         elif kind == "prompt":
-            self.commands.put(frame)
+            self._enqueue_turn(frame)
         elif kind == "steer":
-            if self.active_turn_id is not None and self.adapter is not None:
-                self.adapter.agent.queue_steer(str(frame.get("text") or ""), _normalise_images(frame.get("images")))
+            with self.turn_lock:
+                busy = self.active_turn_id is not None or self.pending_turn_id is not None
+            if busy:
+                self._queue_steer(frame)
             else:
-                self.commands.put(frame)
+                # Idle steer starts a turn; a pending/active steer joins that turn.
+                self._enqueue_turn(frame)
         elif kind in ("approval", "permission"):
             with self.permission_lock:
                 if (
@@ -186,24 +221,32 @@ class Bridge:
                     and self.permission_reply is None
                 ):
                     self.permission_reply = {
-                        "allow": bool(frame.get("allow")),
+                        "allow": frame.get("allow") is True,
                         "message": frame.get("message"),
                     }
         elif kind == "configure":
             self.configure(frame)
         elif kind == "interrupt":
             request_id = frame.get("requestId")
-            if self.active_turn_id is not None:
-                self.abort.set()
+            kill = False
+            with self.turn_lock:
+                if self.active_turn_id is not None:
+                    self.abort.set()
+                    kill = True
+                if self.pending_turn_id is not None:
+                    self.pending_canceled = True
+                    self.abort.set()
                 with self.permission_lock:
                     if self.pending_permission:
                         self.permission_reply = {"allow": False, "message": "The user interrupted the session."}
-                if self.adapter is not None and self.adapter.agent is not None:
-                    try:
-                        self.adapter.agent.env.kill_active()
-                    except Exception:
-                        pass
-            self.emit({"t": "interrupted", "requestId": request_id})
+                # Acknowledge only after the pending/active turn is marked canceled so the
+                # worker cannot finish it as completed after this frame is emitted.
+                self.emit({"t": "interrupted", "requestId": request_id})
+            if kill and self.adapter is not None and self.adapter.agent is not None:
+                try:
+                    self.adapter.agent.env.kill_active()
+                except Exception:
+                    pass
         elif kind == "rewind":
             self.rewind(frame)
         elif kind == "compact":
@@ -217,8 +260,10 @@ class Bridge:
     def open(self, frame: dict[str, Any]) -> None:
         self.config = frame
         self.capabilities = [str(c) for c in (frame.get("capabilities") or [])]
-        env = frame.get("env") if isinstance(frame.get("env"), dict) else {}
-        self.secrets = collect_secrets(env)
+        # Shells inherit os.environ | frame env, and mini's global .env is loaded into
+        # os.environ at import, so redact from the effective environment both see.
+        frame_env = frame.get("env") if isinstance(frame.get("env"), dict) else {}
+        self.secrets = collect_secrets({**os.environ, **frame_env})
         request_id = frame.get("requestId")
         try:
             self.adapter.open(frame)
@@ -316,8 +361,11 @@ class Bridge:
         if self.adapter is None or self.adapter.mode != "confirm":
             return False
         for pattern in self.adapter.options.get("whitelist") or []:
+            if not isinstance(pattern, str) or not pattern.strip():
+                # Fail closed: empty or invalid patterns force an approval.
+                continue
             try:
-                if re.match(str(pattern), command):
+                if re.fullmatch(pattern, command):
                     return False
             except re.error:
                 # Fail closed: a corrupt pattern forces an approval rather than bypassing it.
@@ -329,15 +377,15 @@ class Bridge:
         with self.permission_lock:
             self.permission_reply = None
             self.pending_permission = {"id": permission_id, "command": command}
-        self.emit(
-            {
-                "t": "permission",
-                "turnId": self.current_turn_id,
-                "id": permission_id,
-                "command": command,
-                "cwd": cwd,
-            }
-        )
+        permission_frame: dict[str, Any] = {
+            "t": "permission",
+            "id": permission_id,
+            "command": command,
+            "cwd": cwd,
+        }
+        if self.current_turn_id is not None:
+            permission_frame["turnId"] = self.current_turn_id
+        self.emit(permission_frame)
         while not self.closed:
             with self.permission_lock:
                 if self.permission_reply is not None:
@@ -365,8 +413,11 @@ class Bridge:
         unapplied: list[dict[str, Any]],
         metrics: list[dict[str, str]],
     ) -> None:
-        self.active_turn_id = None
-        self.current_turn_id = None
+        with self.turn_lock:
+            if self.active_turn_id == turn_id:
+                self.active_turn_id = None
+            if self.current_turn_id == turn_id:
+                self.current_turn_id = None
         frame: dict[str, Any] = {
             "t": "turn_end",
             "turnId": turn_id,
@@ -379,14 +430,40 @@ class Bridge:
         if unapplied:
             frame["unappliedSteers"] = unapplied
         self.emit(frame)
-        self.abort.clear()
+        with self.turn_lock:
+            self.abort.clear()
+
+    def _enqueue_turn(self, frame: dict[str, Any]) -> None:
+        turn_id = str(frame.get("turnId") or f"turn-{uuid.uuid4().hex[:10]}")
+        queued = {**frame, "turnId": turn_id}
+        with self.turn_lock:
+            self.pending_turn_id = turn_id
+            self.pending_canceled = False
+        self.commands.put(queued)
+
+    def _queue_steer(self, frame: dict[str, Any]) -> None:
+        adapter = self.adapter
+        agent = getattr(adapter, "agent", None) if adapter is not None else None
+        if agent is None:
+            return
+        agent.queue_steer(str(frame.get("text") or ""), _normalise_images(frame.get("images")))
 
     def process_prompt(self, frame: dict[str, Any]) -> None:
         turn_id = str(frame.get("turnId") or f"turn-{uuid.uuid4().hex[:10]}")
         text = str(frame.get("text") or "")
         images = _normalise_images(frame.get("images"))
-        self.active_turn_id = turn_id
-        self.current_turn_id = turn_id
+        with self.turn_lock:
+            canceled = self.pending_turn_id == turn_id and self.pending_canceled
+            if self.pending_turn_id == turn_id:
+                self.pending_turn_id = None
+                self.pending_canceled = False
+            if not canceled:
+                self.active_turn_id = turn_id
+                self.current_turn_id = turn_id
+        if canceled:
+            # Interrupted while queued: emit one canceled turn_end without running anything.
+            self.finish_turn(turn_id, "canceled", "", None, [], [])
+            return
         if self.adapter is not None:
             self.adapter.current_turn_id = turn_id
             try:
@@ -406,8 +483,11 @@ class Bridge:
                         [],
                     )
                 except Exception:
-                    self.active_turn_id = None
-                    self.current_turn_id = None
+                    with self.turn_lock:
+                        if self.active_turn_id == turn_id:
+                            self.active_turn_id = None
+                        if self.current_turn_id == turn_id:
+                            self.current_turn_id = None
         else:
             self.emit({"t": "error", "turnId": turn_id, "code": "BRIDGE_OPEN_FAILED", "message": "Bridge is not open"})
             self.finish_turn(turn_id, "failed", "", {"message": "Bridge is not open", "code": "BRIDGE_OPEN_FAILED"}, [], [])

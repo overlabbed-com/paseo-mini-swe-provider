@@ -99,6 +99,31 @@ export async function checkDocs(root = scriptRoot) {
     if (!/Model traffic goes to/i.test(text)) errors.push(`${label} is missing model data-flow disclosure`);
     if (!/Session history is stored/i.test(text)) errors.push(`${label} is missing stored-data disclosure`);
     if (!/PASEO_HOME|plugin data directory|plugin-data/i.test(text)) errors.push(`${label} is missing storage path disclosure`);
+    const flat = text.replace(/\s+/g, " ");
+    const listingDisclosure = [
+      /Session listings include a resumable v2 persistence snapshot/i,
+      /full message history/i,
+      /prompts/i,
+      /tool calls/i,
+      /tool outputs/i,
+      /submission/i,
+      /0700/,
+      /0600/,
+      /Archiving hides .* without (?:deleting|erasing)/i,
+    ];
+    for (const pattern of listingDisclosure) {
+      if (!pattern.test(flat)) errors.push(`${label} is missing corrected session-listing disclosure (listings include the full resumable history snapshot): ${pattern}`);
+    }
+    if (/listings?\s+(?:contain|expose|show)\s+only/i.test(flat)) errors.push(`${label} falsely claims session listings expose only summary metadata`);
+    const whitelistDisclosure = text
+      .split(/\n\s*\n/)
+      .filter((paragraph) => /whitelist|whole[- ]command/i.test(paragraph))
+      .map((paragraph) => paragraph.replace(/\s+/g, " "))
+      .join(" ");
+    if (!/whole[- ]command/i.test(whitelistDisclosure)) errors.push(`${label} whitelist disclosure must say patterns match the whole command`);
+    if (!/full match|fullmatch/i.test(whitelistDisclosure)) errors.push(`${label} whitelist disclosure must say matching is full-match`);
+    if (!/not a (?:shell )?sandbox/i.test(whitelistDisclosure)) errors.push(`${label} whitelist disclosure must say the whitelist is not a shell sandbox`);
+    if (!/confirm/i.test(whitelistDisclosure)) errors.push(`${label} whitelist disclosure must say the whitelist applies in confirm mode`);
   }
   for (const forbidden of [/paseo plugin (?:add|install)/i, /\bnpm (?:install|i)\b/i, /\bbadge\b/i, /shields\.io/i, /\bchangelog\b/i]) {
     if (forbidden.test(overview)) errors.push(`OVERVIEW.md contains a forbidden registry phrase: ${forbidden}`);

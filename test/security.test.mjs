@@ -9,6 +9,7 @@ import {
   connect,
   newHome,
   openSession,
+  sleep,
   waitForEvent,
 } from "./host_helpers.mjs";
 import { pathFor } from "../server/internal/store.ts";
@@ -207,4 +208,68 @@ test("invalid whitelist fails closed and an unoffered permission capability deni
   assert.ok(approval);
   assert.equal(approval.allow, false);
   assert.match(approval.message, /does not support command approvals/i);
+});
+
+test("split stderr chunks are redacted as complete lines and oversized bridge lines are dropped", async () => {
+  const secret = "sk-split-SENTINEL-123456789";
+  const captured = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => captured.push(args.join(" "));
+  console.warn = (...args) => captured.push(args.join(" "));
+  try {
+    const ctx = await connect();
+    connections.push(ctx.connection);
+    await openSession(ctx.connection, "s1", {
+      env: { OPENAI_API_KEY: secret, FAKE_SPLIT_STDERR_VALUE: secret },
+    });
+    await waitForEvent(ctx.events, "session.ready");
+    await sleep(150);
+    await ctx.connection.close();
+    assert.equal(captured.some((line) => line.includes(secret)), false);
+    assert.equal(captured.some((line) => line.includes("sk-split-")), false);
+    assert.ok(captured.some((line) => line.includes("[redacted]")));
+
+    const boundarySecret = "sk-live-BOUNDARY-SECRET-1234567890";
+    captured.length = 0;
+    const boundary = await connect();
+    connections.push(boundary.connection);
+    await openSession(boundary.connection, "s1", {
+      env: { OPENAI_API_KEY: boundarySecret, FAKE_BOUNDARY_STDERR_VALUE: boundarySecret },
+    });
+    await waitForEvent(boundary.events, "session.ready");
+    await sleep(200);
+    await boundary.connection.close();
+    assert.equal(captured.some((line) => line.includes(boundarySecret)), false);
+    assert.equal(captured.some((line) => line.includes("sk-live-BOUNDARY-SECRET")), false);
+    assert.equal(captured.some((line) => line.includes("SECRET-1234567890")), false);
+
+    const big = await connect();
+    connections.push(big.connection);
+    await openSession(big.connection, "s1", { env: { FAKE_HUGE_LINE: "1" } });
+    assert.ok(big.events.some((event) => event.type === "session.ready"));
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+});
+
+test("session-only credential values are scrubbed from validation errors", async () => {
+  const ctx = await connect();
+  connections.push(ctx.connection);
+  const secret = "sk-session-only-SENTINEL-778899";
+  await openSession(ctx.connection, "s1", { env: { SESSION_API_KEY: secret, GITHUB_PAT: secret } });
+  await ctx.connection.send({
+    type: "session.prompt",
+    sessionId: "s1",
+    prompt: {
+      clientMessageId: "c-secret-image",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "image", mimeType: secret, data: "aGVsbG8=" }] },
+    },
+  });
+  const failed = await waitForEvent(ctx.events, "session.prompt_result", (event) => event.clientMessageId === "c-secret-image");
+  assert.equal(failed.result.type, "failed");
+  assert.equal(failed.result.error.code, "INVALID_ATTACHMENT");
+  assert.equal(JSON.stringify(failed).includes(secret), false);
 });

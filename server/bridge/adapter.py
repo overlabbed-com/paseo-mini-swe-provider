@@ -16,7 +16,7 @@ import traceback
 import uuid
 from collections import deque
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 # Must be set before importing mini-swe-agent, which otherwise prints a startup banner
 # to stdout and would corrupt the NDJSON frame channel.
@@ -37,6 +37,7 @@ from minisweagent.exceptions import (  # noqa: E402
 from minisweagent.models.test_models import DeterministicToolcallModel  # noqa: E402
 
 import prompts  # noqa: E402
+from mini_bridge import is_secret_name  # noqa: E402
 from repo_map import repo_map, repo_map_enabled  # noqa: E402
 
 try:
@@ -65,6 +66,30 @@ except Exception:  # pragma: no cover - reported at construction when litellm is
 PRESERVED_MESSAGES = 2
 PROTOCOL = 2
 BRIDGE_VERSION = "1.0.0"
+TOOL_OUTPUT_FRAME_LIMIT = 256_000
+FRAME_OUTPUT_TRUNCATION_MARKER = "\n… (output truncated)"
+
+
+def cap_frame_output(text: str, limit: int = TOOL_OUTPUT_FRAME_LIMIT) -> str:
+    """Bound shell output placed in emitted frames; stored observations keep full output."""
+    if len(text) <= limit:
+        return text
+    keep = max(0, limit - len(FRAME_OUTPUT_TRUNCATION_MARKER))
+    return text[:keep] + FRAME_OUTPUT_TRUNCATION_MARKER
+
+
+def _frame_with_turn(t: str, turn_id: str | None, **fields: Any) -> dict[str, Any]:
+    """Build a frame, omitting turnId entirely when there is no current turn (never null)."""
+    frame: dict[str, Any] = {"t": t}
+    if turn_id is not None:
+        frame["turnId"] = turn_id
+    frame.update(fields)
+    return frame
+
+
+def _public_messages(messages: list[dict]) -> list[dict]:
+    """Drop mini's internal terminal role=exit messages before calling the inner model."""
+    return [message for message in messages if not (isinstance(message, dict) and message.get("role") == "exit")]
 
 
 class BridgeError(Exception):
@@ -211,6 +236,43 @@ def _normalise_images(raw: Any) -> list[dict[str, str]]:
     return out
 
 
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Snapshot descendants of root_pid via ps so setsid children can be killed too."""
+    if os.name != "posix":
+        return []
+    try:
+        completed = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    children: dict[int, list[int]] = {}
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    descendants: list[int] = []
+    pending = [root_pid]
+    seen = {root_pid}
+    while pending:
+        current = pending.pop()
+        for child in children.get(current, []):
+            if child in seen:
+                continue
+            seen.add(child)
+            descendants.append(child)
+            pending.append(child)
+    return descendants
+
+
 def _kill_group(process: subprocess.Popen[str]) -> None:
     try:
         if os.name == "posix":
@@ -221,6 +283,44 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
         pass
 
 
+def _terminate_tree(process: subprocess.Popen[str], extra_pids: Any = ()) -> None:
+    """Kill the process group plus every descendant observed before and during the run."""
+    descendants = set(_descendant_pids(process.pid)) | {int(pid) for pid in extra_pids}
+    _kill_group(process)
+    for pid in descendants:
+        if pid == process.pid:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def _drain_after_kill(process: subprocess.Popen[str], timeout: float = 2.0) -> str:
+    """Bounded post-kill communicate; never wait indefinitely on a leaked pipe holder."""
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+        return stdout or ""
+    except subprocess.TimeoutExpired as error:
+        partial = error.output or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        try:
+            if process.stdout is not None:
+                process.stdout.close()
+        except OSError:
+            pass
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return partial
+
+
 class ContainedEnvironment(LocalEnvironment):
     """LocalEnvironment with cooperative abort and immediate process-group kill."""
 
@@ -229,12 +329,14 @@ class ContainedEnvironment(LocalEnvironment):
         self.abort = abort
         self._active_lock = threading.Lock()
         self._active_process: subprocess.Popen[str] | None = None
+        self._active_tracked: set[int] = set()
 
     def kill_active(self) -> None:
         with self._active_lock:
             process = self._active_process
+            tracked = list(self._active_tracked)
         if process is not None and process.poll() is None:
-            _kill_group(process)
+            _terminate_tree(process, tracked)
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         if self.abort.is_set():
@@ -243,23 +345,46 @@ class ContainedEnvironment(LocalEnvironment):
         cwd = cwd or self.config.cwd or os.getcwd()
         timeout_value = int(timeout or self.config.timeout)
         env = os.environ | self.config.env
-        process = subprocess.Popen(
-            command,
-            shell=True,
-            text=True,
-            cwd=cwd,
-            env=env,
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=os.name == "posix",
-        )
-        with self._active_lock:
-            self._active_process = process
-        deadline = time.monotonic() + timeout_value
+        process: subprocess.Popen[str] | None = None
         aborted: str | None = None
+        output: dict[str, Any]
+        tracked: set[int] = set()
+        stop_tracking = threading.Event()
+        tracker: threading.Thread | None = None
         try:
+            if os.name == "posix":
+                # Keep the shell alive while background jobs are running so a
+                # setsid() child still belongs to a live tree we can terminate.
+                script = f"{command}\n__mswa_status=$?\nwait\nexit $__mswa_status"
+                argv: Any = ["/bin/sh", "-c", script]
+                shell_enabled = False
+            else:  # pragma: no cover
+                argv = command
+                shell_enabled = True
+            process = subprocess.Popen(
+                argv,
+                shell=shell_enabled,
+                text=True,
+                cwd=cwd,
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=os.name == "posix",
+            )
+            with self._active_lock:
+                self._active_process = process
+                self._active_tracked = tracked
+
+            def track_descendants() -> None:
+                while not stop_tracking.is_set():
+                    tracked.update(_descendant_pids(process.pid))
+                    stop_tracking.wait(0.05)
+
+            tracker = threading.Thread(target=track_descendants, name="mini-descendants", daemon=True)
+            tracker.start()
+            deadline = time.monotonic() + timeout_value
             while True:
                 try:
                     stdout, _ = process.communicate(timeout=0.1)
@@ -267,9 +392,8 @@ class ContainedEnvironment(LocalEnvironment):
                     break
                 except subprocess.TimeoutExpired:
                     if self.abort.is_set():
-                        _kill_group(process)
-                        stdout, _ = process.communicate()
-                        aborted = stdout or ""
+                        _terminate_tree(process, tracked)
+                        aborted = _drain_after_kill(process)
                         output = {
                             "output": aborted,
                             "returncode": -1,
@@ -277,8 +401,8 @@ class ContainedEnvironment(LocalEnvironment):
                         }
                         break
                     if time.monotonic() >= deadline:
-                        _kill_group(process)
-                        stdout, _ = process.communicate()
+                        _terminate_tree(process, tracked)
+                        stdout = _drain_after_kill(process)
                         error = subprocess.TimeoutExpired(command, timeout_value, output=stdout)
                         output = {
                             "output": stdout or "",
@@ -287,7 +411,12 @@ class ContainedEnvironment(LocalEnvironment):
                             "extra": {"exception_type": "TimeoutExpired", "exception": str(error)},
                         }
                         break
-        except Exception as error:  # mirrors LocalEnvironment's failure shape
+        except Exception as error:  # mirrors LocalEnvironment's failure shape (including Popen errors)
+            if process is not None and process.poll() is None:
+                try:
+                    _terminate_tree(process, tracked)
+                except Exception:
+                    pass
             raw = getattr(error, "output", None) or ""
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8", errors="replace")
@@ -298,9 +427,14 @@ class ContainedEnvironment(LocalEnvironment):
                 "extra": {"exception_type": type(error).__name__, "exception": str(error)},
             }
         finally:
-            with self._active_lock:
-                if self._active_process is process:
-                    self._active_process = None
+            stop_tracking.set()
+            if tracker is not None:
+                tracker.join(timeout=0.2)
+            if process is not None:
+                with self._active_lock:
+                    if self._active_process is process:
+                        self._active_process = None
+                        self._active_tracked = set()
         if aborted is not None:
             try:
                 self._check_finished(output)
@@ -364,14 +498,14 @@ class ObservedContext:
             self.last_post_tokens = None
             self.last_summary = None
             self.bridge.emit(
-                {
-                    "t": "compaction",
-                    "turnId": self.bridge.current_turn_id,
-                    "id": comp_id,
-                    "phase": "loading",
-                    "trigger": trigger,
-                    "preTokens": tokens,
-                }
+                _frame_with_turn(
+                    "compaction",
+                    self.bridge.current_turn_id,
+                    id=comp_id,
+                    phase="loading",
+                    trigger=trigger,
+                    preTokens=tokens,
+                )
             )
             old_threshold = self.inner.config.threshold
             if forced:
@@ -391,14 +525,14 @@ class ObservedContext:
                 extra = agent.messages[-1].get("extra", {}) if agent.messages else {}
                 compaction_extra = extra.get("compaction", {}) if isinstance(extra, dict) else {}
                 replaced = compaction_extra.get("replaced_messages") if isinstance(compaction_extra, dict) else None
-                event: dict[str, Any] = {
-                    "t": "compaction",
-                    "turnId": self.bridge.current_turn_id,
-                    "id": comp_id,
-                    "phase": "completed",
-                    "trigger": trigger,
-                    "preTokens": tokens,
-                }
+                event: dict[str, Any] = _frame_with_turn(
+                    "compaction",
+                    self.bridge.current_turn_id,
+                    id=comp_id,
+                    phase="completed",
+                    trigger=trigger,
+                    preTokens=tokens,
+                )
                 if post is not None:
                     event["postTokens"] = post
                 if isinstance(replaced, list) and len(replaced) == 2:
@@ -422,14 +556,14 @@ class ObservedContext:
                 post = estimate_context_tokens(new_messages)
                 self.last_pre_tokens = tokens
                 self.last_post_tokens = post
-                event: dict[str, Any] = {
-                    "t": "compaction",
-                    "turnId": self.bridge.current_turn_id,
-                    "id": f"compaction:{uuid.uuid4().hex[:12]}",
-                    "phase": "completed",
-                    "trigger": "manual" if forced else "auto",
-                    "replaced": [old_start, new_start],
-                }
+                event: dict[str, Any] = _frame_with_turn(
+                    "compaction",
+                    self.bridge.current_turn_id,
+                    id=f"compaction:{uuid.uuid4().hex[:12]}",
+                    phase="completed",
+                    trigger="manual" if forced else "auto",
+                    replaced=[old_start, new_start],
+                )
                 if tokens is not None:
                     event["preTokens"] = tokens
                 if post is not None:
@@ -458,12 +592,14 @@ class RecordingModel:
         return self.inner.context_window
 
     def query(self, messages: list[dict], **kwargs: Any) -> dict:
-        message = self.inner.query(messages, **kwargs)
+        # mini appends terminal role=exit messages to agent.messages; they stay stored for
+        # replay/submission but must never be sent to the model API.
+        message = self.inner.query(_public_messages(messages), **kwargs)
         self.adapter.on_model_response(message)
         return message
 
     def query_text(self, messages: list[dict]) -> dict:
-        response = self.inner.query_text(messages)
+        response = self.inner.query_text(_public_messages(messages))
         self.adapter.on_usage_only(response)
         return response
 
@@ -518,20 +654,25 @@ class PaseoAgent(DefaultAgent):
         return f"call-{self._call_counter}"
 
     def execute_actions(self, message: dict) -> list[dict]:
-        actions = message.get("extra", {}).get("actions", [])
+        extra = message.get("extra") if isinstance(message.get("extra"), dict) else {}
+        actions = extra.get("actions", []) if isinstance(extra.get("actions", []), list) else []
         outputs: list[dict] = []
+        not_executed_kind = "skipped"
         try:
             for action in actions:
                 command = str(action.get("command", ""))
                 if self.bridge.abort.is_set():
+                    not_executed_kind = "canceled"
                     raise _Aborted("")
                 if self.bridge.should_confirm(command):
                     decision = self.bridge.ask_permission(command, self.env.config.cwd or os.getcwd())
                     if not decision.get("allow"):
                         if self.bridge.abort.is_set():
+                            not_executed_kind = "canceled"
                             raise _Aborted("")
                         note = str(decision.get("message") or "").strip()
                         detail = f" with the following message: {note}" if note else ""
+                        not_executed_kind = "denied"
                         raise UserInterruption(
                             {
                                 "role": "user",
@@ -545,69 +686,87 @@ class PaseoAgent(DefaultAgent):
                 call_id = str(action.get("tool_call_id") or self._next_call_id())
                 cwd = self.env.config.cwd or os.getcwd()
                 self.bridge.emit(
-                    {
-                        "t": "tool_start",
-                        "turnId": self.bridge.current_turn_id,
-                        "callId": call_id,
-                        "command": command,
-                        "cwd": cwd,
-                    }
+                    _frame_with_turn(
+                        "tool_start",
+                        self.bridge.current_turn_id,
+                        callId=call_id,
+                        command=command,
+                        cwd=cwd,
+                    )
                 )
                 try:
                     output = self.env.execute(action)
                 except Submitted as submitted:
+                    submitted_output = _first_text(submitted.messages)
+                    outputs.append({"output": submitted_output, "returncode": 0, "exception_info": ""})
                     self.bridge.emit(
-                        {
-                            "t": "tool_end",
-                            "turnId": self.bridge.current_turn_id,
-                            "callId": call_id,
-                            "status": "completed",
-                            "output": _first_text(submitted.messages),
-                            "exitCode": 0,
-                        }
+                        _frame_with_turn(
+                            "tool_end",
+                            self.bridge.current_turn_id,
+                            callId=call_id,
+                            status="completed",
+                            output=cap_frame_output(submitted_output),
+                            exitCode=0,
+                        )
                     )
                     raise
                 except _Aborted as aborted:
+                    not_executed_kind = "canceled"
                     self.bridge.emit(
-                        {
-                            "t": "tool_end",
-                            "turnId": self.bridge.current_turn_id,
-                            "callId": call_id,
-                            "status": "canceled",
-                            "output": aborted.output or "",
-                            "exitCode": None,
-                        }
+                        _frame_with_turn(
+                            "tool_end",
+                            self.bridge.current_turn_id,
+                            callId=call_id,
+                            status="canceled",
+                            output=cap_frame_output(aborted.output or ""),
+                            exitCode=None,
+                        )
                     )
                     raise
                 except Exception as error:
+                    not_executed_kind = "canceled"
                     self.bridge.emit(
-                        {
-                            "t": "tool_end",
-                            "turnId": self.bridge.current_turn_id,
-                            "callId": call_id,
-                            "status": "failed",
-                            "output": "",
-                            "exitCode": None,
-                            "error": f"{type(error).__name__}: {error}",
-                        }
+                        _frame_with_turn(
+                            "tool_end",
+                            self.bridge.current_turn_id,
+                            callId=call_id,
+                            status="failed",
+                            output="",
+                            exitCode=None,
+                            error=f"{type(error).__name__}: {error}",
+                        )
                     )
                     raise
+                output = {**output, "output": cap_frame_output(str(output.get("output") or ""))}
                 outputs.append(output)
                 code = output.get("returncode")
                 exit_code = code if isinstance(code, int) and not isinstance(code, bool) else None
                 status = "completed" if code == 0 else "failed"
-                event: dict[str, Any] = {
-                    "t": "tool_end",
-                    "turnId": self.bridge.current_turn_id,
-                    "callId": call_id,
-                    "status": status,
-                    "output": str(output.get("output") or ""),
-                    "exitCode": exit_code,
-                }
+                event: dict[str, Any] = _frame_with_turn(
+                    "tool_end",
+                    self.bridge.current_turn_id,
+                    callId=call_id,
+                    status=status,
+                    output=str(output.get("output") or ""),
+                    exitCode=exit_code,
+                )
                 if output.get("exception_info"):
                     event["error"] = str(output.get("exception_info"))
                 self.bridge.emit(event)
         finally:
+            # Every tool_call must receive a tool response before the next model call;
+            # unexecuted actions get a neutral observation tagged with why they did not run.
+            while len(outputs) < len(actions):
+                if not_executed_kind == "denied":
+                    info = "The user denied this command."
+                    marker = {"denied": True}
+                elif not_executed_kind == "canceled":
+                    info = "The command was canceled."
+                    marker = {"canceled": True}
+                else:
+                    info = "Action was not executed."
+                    marker = {"skipped": True}
+                outputs.append({"output": "", "returncode": -1, "exception_info": info, "extra": marker})
             observations = self.model.format_observation_messages(message, outputs, self.get_template_vars())
             self.add_messages(*observations)
         return observations
@@ -755,9 +914,31 @@ OPEN_ONLY = {
 LIVE_OPTIONS = {
     "whitelist", "costLimit", "stepLimit", "wallTimeLimit", "commandTimeout", "trajectoryPath",
 }
-SECRET_KEY_RE = re.compile(r"(api[-_]?key|token|secret|password)", re.IGNORECASE)
 INTERNAL_OPTIONS = {"outputs", "litellmModelRegistry"}
 ALL_OPTIONS = set(DEFAULTS) | INTERNAL_OPTIONS
+# Mirror of isRoutingOverrideKey in server/internal/options.ts.
+ROUTING_OVERRIDE_KEYS = frozenset({"apibase", "baseurl", "apiurl", "customllmprovider", "extraheaders", "headers"})
+
+
+def is_routing_override_key(key: str) -> bool:
+    return re.sub(r"[^a-z0-9]", "", str(key).lower()) in ROUTING_OVERRIDE_KEYS
+
+
+def _check_no_secret_keys(value: Any, path: str) -> None:
+    """Recursively reject credential-shaped and routing/header override keys (mirrors host)."""
+    if isinstance(value, list):
+        for index, entry in enumerate(value):
+            _check_no_secret_keys(entry, f"{path}[{index}]")
+        return
+    if not isinstance(value, dict):
+        return
+    for key, entry in value.items():
+        if is_secret_name(str(key)) or is_routing_override_key(str(key)):
+            raise BridgeError(
+                "INVALID_OPTION",
+                f"Invalid option {path}.{key}: credentials and routing/header overrides are not accepted in options",
+            )
+        _check_no_secret_keys(entry, f"{path}.{key}")
 
 
 def _option_error(name: str, message: str) -> BridgeError:
@@ -777,13 +958,17 @@ def _validate_option_value(name: str, value: Any) -> Any:
         parsed = urlparse(value)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise _option_error(name, "must be an http(s) URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise _option_error(name, "must not include credentials in the URL")
+        for query_name, _ in parse_qsl(parsed.query, keep_blank_values=True):
+            normalized_query = re.sub(r"[^a-z0-9]+", "_", query_name.lower())
+            if is_secret_name(query_name) or re.search(r"(^|_)(?:sig|signature|auth)$", normalized_query):
+                raise _option_error(name, "must not include credentials in the query string")
         return value
     if name == "modelKwargs":
         if not isinstance(value, dict):
             raise _option_error(name, "must be an object")
-        for key in value:
-            if SECRET_KEY_RE.search(str(key)) or key in ("apiKey", "OPENAI_API_KEY"):
-                raise BridgeError("INVALID_OPTION", f"Invalid option modelKwargs.{key}: credentials are not accepted in options")
+        _check_no_secret_keys(value, name)
         return copy.deepcopy(value)
     if name == "modelClass":
         if value not in ("litellm", "litellm_textbased", "deterministic"):
@@ -797,6 +982,8 @@ def _validate_option_value(name: str, value: Any) -> Any:
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise _option_error(name, "must be an array of regex strings")
         for pattern in value:
+            if not pattern.strip():
+                raise BridgeError("INVALID_WHITELIST", f"Invalid whitelist pattern {pattern!r}: pattern must not be empty")
             try:
                 re.compile(pattern)
             except re.error as error:
@@ -885,7 +1072,7 @@ def _validate_options(raw: Any, *, for_open: bool = True) -> dict[str, Any]:
         raise BridgeError("INVALID_OPTION", "provider options must be an object")
     result: dict[str, Any] = dict(DEFAULTS) if for_open else {}
     for key, value in raw.items():
-        if key in ("apiKey", "OPENAI_API_KEY", "api_key") or (for_open and SECRET_KEY_RE.search(str(key))):
+        if is_secret_name(key):
             raise BridgeError("INVALID_OPTION", f"Invalid option {key}: credentials are not accepted in options")
         if key not in ALL_OPTIONS:
             raise _option_error(str(key), "unknown option")
@@ -1200,26 +1387,26 @@ class Adapter:
         reasoning = assistant_reasoning(message)
         if text or reasoning:
             msg_index = len(agent.messages)
-            turn_id = self.current_turn_id or self.bridge.current_turn_id or ""
+            turn_id = self.current_turn_id or self.bridge.current_turn_id
             self.bridge.emit(
-                {
-                    "t": "assistant",
-                    "turnId": turn_id,
-                    "id": f"assistant:{turn_id}:{msg_index}",
-                    "text": text,
-                    "reasoning": reasoning,
-                    "msgIndex": msg_index,
-                }
+                _frame_with_turn(
+                    "assistant",
+                    turn_id,
+                    id=f"assistant:{turn_id or ''}:{msg_index}",
+                    text=text,
+                    reasoning=reasoning,
+                    msgIndex=msg_index,
+                )
             )
         usage = extract_usage(message, self.context_window)
         self._accumulate_usage(usage)
         if usage:
             self.bridge.emit(
-                {
-                    "t": "usage",
-                    "turnId": self.current_turn_id or self.bridge.current_turn_id,
-                    "usage": usage,
-                }
+                _frame_with_turn(
+                    "usage",
+                    self.current_turn_id or self.bridge.current_turn_id,
+                    usage=usage,
+                )
             )
 
     def on_usage_only(self, response: dict[str, Any]) -> None:
@@ -1227,11 +1414,11 @@ class Adapter:
         self._accumulate_usage(usage)
         if usage:
             self.bridge.emit(
-                {
-                    "t": "usage",
-                    "turnId": self.current_turn_id or self.bridge.current_turn_id,
-                    "usage": usage,
-                }
+                _frame_with_turn(
+                    "usage",
+                    self.current_turn_id or self.bridge.current_turn_id,
+                    usage=usage,
+                )
             )
 
     def _turn_metrics(self, started: float) -> list[dict[str, str]]:
@@ -1263,11 +1450,11 @@ class Adapter:
         snapshot = self.snapshot()
         exit_status = snapshot.get("exitStatus") or ""
         self.bridge.emit(
-            {
-                "t": "usage",
-                "turnId": turn_id,
-                "usage": {"totalCostUsd": round(float(agent.cost), 6)},
-            }
+            _frame_with_turn(
+                "usage",
+                turn_id,
+                usage={"totalCostUsd": round(float(agent.cost), 6)},
+            )
         )
         if self.trajectory_path:
             self.write_trajectory(turn_id)
@@ -1306,13 +1493,13 @@ class Adapter:
                 raise
         except Exception as error:
             self.bridge.emit(
-                {
-                    "t": "notice",
-                    "turnId": turn_id,
-                    "severity": "warning",
-                    "title": "Trajectory write failed",
-                    "description": f"Could not write trajectory to {self.trajectory_path}: {error}",
-                }
+                _frame_with_turn(
+                    "notice",
+                    turn_id,
+                    severity="warning",
+                    title="Trajectory write failed",
+                    description=f"Could not write trajectory to {self.trajectory_path}: {error}",
+                )
             )
 
     # -- live configuration -------------------------------------------------
@@ -1334,7 +1521,7 @@ class Adapter:
         thinking_present = "thinkingEffort" in raw
         thinking = raw.pop("thinkingEffort", "__absent__")
         for key, value in raw.items():
-            if key in ("apiKey", "OPENAI_API_KEY", "api_key") or SECRET_KEY_RE.search(str(key)):
+            if is_secret_name(key):
                 raise BridgeError("INVALID_OPTION", f"Invalid option {key}: credentials are not accepted in options")
             if key in OPEN_ONLY:
                 if value is None:
@@ -1437,7 +1624,7 @@ class Adapter:
         agent = self.agent
         if agent is None:
             raise BridgeError("BRIDGE_OPEN_FAILED", "Session is not open")
-        if self.bridge.active_turn_id is not None:
+        if self.bridge.active_turn_id is not None or getattr(self.bridge, "pending_turn_id", None) is not None:
             raise BridgeError("REVERT_BUSY", "Cannot rewind while a turn is active")
         keep = max(0, min(int(keep_index), len(agent.messages)))
         agent.messages = agent.messages[:keep]
