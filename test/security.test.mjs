@@ -244,6 +244,20 @@ test("split stderr chunks are redacted as complete lines and oversized bridge li
     assert.equal(captured.some((line) => line.includes("sk-live-BOUNDARY-SECRET")), false);
     assert.equal(captured.some((line) => line.includes("SECRET-1234567890")), false);
 
+    const alignedSecret = "sk-live-ALIGNED-SECRET-1234567890";
+    captured.length = 0;
+    const aligned = await connect();
+    connections.push(aligned.connection);
+    await openSession(aligned.connection, "s1", {
+      env: { OPENAI_API_KEY: alignedSecret, FAKE_ALIGNED_STDERR_VALUE: alignedSecret },
+    });
+    await waitForEvent(aligned.events, "session.ready");
+    await sleep(200);
+    await aligned.connection.close();
+    assert.equal(captured.some((line) => line.includes(alignedSecret)), false);
+    assert.equal(captured.some((line) => line.includes("sk-live-ALIGNED")), false);
+    assert.equal(captured.some((line) => line.includes("ALIGNED-SECRET")), false);
+
     const big = await connect();
     connections.push(big.connection);
     await openSession(big.connection, "s1", { env: { FAKE_HUGE_LINE: "1" } });

@@ -74,7 +74,7 @@ MUTANT version-gate: killed (exit 1)
 Real bridge + mini-swe-agent 3.1.0 contract/unit/e2e suite plus improvement tool tests:
 
 ```text
-Ran 65 tests in 95.742s
+Ran 67 tests in 101.416s
 OK
 ```
 
@@ -189,6 +189,20 @@ Final local verification at 2026-12-23 01:20 UTC (2026-12-22 5:20 PM Pacific):
 - `python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json --ignore-duration`:
   exit 0, passRate/calls/cost unchanged, no regressions.
 - `openspec validate build-paseo-mini-swe-provider --strict`: Change is valid.
+
+A final focused adversarial re-review of the second pass verified the archive, configure
+cancel, live acceptance, CI comparator, simple background/setsid, and ordinary output fixes,
+and surfaced three narrower boundary cases. The third pass capped successful submission
+content in both the synthetic tool observation and exit message, replaced stderr raw-prefix
+flushing with whole-line suppression for oversized unterminated lines, added camelCase and
+acronym normalization to query credential checks in TS and Python, and added a unique
+per-command environment token so timeout/interrupt can kill double-forked reparented
+descendants on Linux (`/proc`) and macOS (`KERN_PROCARGS2`). Regression tests cover large
+successful submission state size, aligned and split stderr boundary secrets, camelCase query
+names, and rapid double-fork timeout cleanup. Final local gates at 2026-12-23 01:27 UTC
+(2026-12-22 5:27 PM Pacific): `npm run check` exit 0 with 116 Node tests and 7/7 mutants
+killed, Python suite 67 tests in 101.416s OK, offline eval 5/5, comparator exit 0 with
+`ignoreDuration: true`, OpenSpec strict valid.
 
 Live push/tag, installed-daemon deployment, real-model live acceptance, live baseline
 evaluation and the repoMap A/B experiment remain unrun and require operator approval;

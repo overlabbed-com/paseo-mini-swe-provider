@@ -61,20 +61,19 @@ export class BridgeProcess {
   private readonly child: ChildProcessWithoutNullStreams;
   private buffer = "";
   private stderrBuffer = "";
+  private stderrSuppressed = false;
   private readonly frameListeners = new Set<(frame: unknown) => void>();
   private readonly exitListeners = new Set<(code: number | null) => void>();
   private readonly exitedPromise: Promise<number | null>;
   private exited = false;
   private closePromise: Promise<void> | undefined;
   private readonly secrets: string[];
-  private readonly maxSecretLength: number;
   readonly script: string;
 
   private constructor(child: ChildProcessWithoutNullStreams, script: string, secrets: string[]) {
     this.child = child;
     this.script = script;
     this.secrets = secrets;
-    this.maxSecretLength = secrets.reduce((maximum, secret) => Math.max(maximum, secret.length), 0);
     this.exitedPromise = new Promise((resolveExit) => {
       child.once("close", (code) => {
         this.flushStderr();
@@ -87,7 +86,15 @@ export class BridgeProcess {
     child.stdout.on("data", (chunk: string) => this.receive(chunk));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
-      this.stderrBuffer += String(chunk);
+      let text = String(chunk);
+      if (this.stderrSuppressed) {
+        const newline = text.indexOf("\n");
+        if (newline < 0) return;
+        text = text.slice(newline + 1);
+        this.stderrSuppressed = false;
+        this.stderrBuffer = "";
+      }
+      this.stderrBuffer += text;
       let newline = this.stderrBuffer.indexOf("\n");
       while (newline >= 0) {
         const line = this.stderrBuffer.slice(0, newline).replace(/\r$/u, "");
@@ -95,13 +102,10 @@ export class BridgeProcess {
         if (line !== "") console.log(`[mini-swe] ${redactText(line, this.secrets)}`);
         newline = this.stderrBuffer.indexOf("\n");
       }
-      const stderrLimit = Math.max(MAX_STDERR_BUFFER, this.maxSecretLength * 2);
-      if (this.stderrBuffer.length > stderrLimit) {
-        const keep = Math.max(0, this.maxSecretLength - 1);
-        const cut = this.stderrBuffer.length - keep;
-        const flush = this.stderrBuffer.slice(0, cut);
-        this.stderrBuffer = this.stderrBuffer.slice(cut);
-        if (flush !== "") console.log(`[mini-swe] ${redactText(flush, this.secrets)}`);
+      if (this.stderrBuffer.length > MAX_STDERR_BUFFER) {
+        console.log(`[mini-swe] stderr line exceeded ${MAX_STDERR_BUFFER} characters; remainder suppressed`);
+        this.stderrBuffer = "";
+        this.stderrSuppressed = true;
       }
     });
     child.once("error", (error) => {
@@ -125,6 +129,11 @@ export class BridgeProcess {
   }
 
   private flushStderr(): void {
+    if (this.stderrSuppressed) {
+      this.stderrSuppressed = false;
+      this.stderrBuffer = "";
+      return;
+    }
     if (this.stderrBuffer.trim() === "") {
       this.stderrBuffer = "";
       return;

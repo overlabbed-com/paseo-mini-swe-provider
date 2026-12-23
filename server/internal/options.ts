@@ -121,6 +121,14 @@ function isSecretName(name: string): boolean {
   return /(^|_)(?:pat|pass|key)$/i.test(lower) || /_pwd$/i.test(lower);
 }
 
+function normalizedQueryName(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_");
+}
+
 /** Routing/header overrides that would bypass the gateway guard or smuggle credentials. */
 function isRoutingOverrideKey(key: string): boolean {
   const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -205,8 +213,7 @@ function validateOne(key: string, raw: unknown): unknown {
       throw optionError(key, "must not include credentials in the URL");
     }
     for (const [name] of parsed.searchParams) {
-      const normalizedName = name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      if (isSecretKey(name) || /(^|_)(?:sig|signature|auth)$/u.test(normalizedName)) {
+      if (isSecretKey(name) || /(^|_)(?:sig|signature|auth)$/u.test(normalizedQueryName(name))) {
         throw optionError(key, "must not include credentials in the query string");
       }
     }

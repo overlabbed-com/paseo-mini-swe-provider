@@ -20,8 +20,8 @@
       "id": "cancel-kill",
       "description": "Disable process-tree termination on cancellation.",
       "target": "server/bridge/adapter.py",
-      "find": "    descendants = set(_descendant_pids(process.pid)) | {int(pid) for pid in extra_pids}\n    _kill_group(process)\n    for pid in descendants:",
-      "replace": "    return\n    _kill_group(process)\n    for pid in descendants:",
+      "find": "    descendants = set(_descendant_pids(process.pid)) | {int(pid) for pid in extra_pids}\n    if token:\n        descendants |= _tagged_processes(token)\n    _kill_group(process)",
+      "replace": "    return\n    _kill_group(process)",
       "test": "cd test/bridge && \"$MINI_SWE_PYTHON\" -m unittest test_bridge_e2e.BridgeE2ETests.test_interrupt_kills_process_group_and_next_prompt_works"
     },
     {

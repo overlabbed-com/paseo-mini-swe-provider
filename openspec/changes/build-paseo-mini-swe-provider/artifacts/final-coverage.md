@@ -10,7 +10,7 @@ Recorded 2026-12-23 00:01 UTC (2026-12-22 4:01 PM Pacific) for the offline imple
 | `npm run typecheck` | 0 | no diagnostics |
 | `npm test` | 0 | 116 tests, 116 pass, 0 fail |
 | `npm run check` | 0 | typecheck + 116 Node tests + 64-row coverage + docs + gen drift + mutation selftest + 7/7 mutants killed (min 5) |
-| `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 test/bridge/run_all.py` | 0 | 65 Python tests in 95.742s, OK |
+| `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 test/bridge/run_all.py` | 0 | 67 Python tests in 101.416s, OK |
 | `MINI_SWE_PYTHON="$HOME/.local/mini-swe/bin/python" python3 scripts/eval.py offline --report evals/reports/offline.json` | 0 | 5/5 offline tasks passed; report matches `evals/baselines/offline.json` |
 | `python3 scripts/compare_eval.py evals/baselines/offline.json evals/reports/offline.json --ignore-duration` | 0 | `passed: true`, `regressions: []`, threshold 0.2, `ignoreDuration: true` |
 | `openspec validate build-paseo-mini-swe-provider --strict` | 0 | Change is valid |

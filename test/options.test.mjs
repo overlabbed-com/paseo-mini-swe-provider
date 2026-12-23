@@ -163,6 +163,9 @@ test("apiBase refuses embedded credentials and credential-bearing query paramete
     "https://gateway.example/v1?signature=abc",
     "https://gateway.example/v1?x-auth=secret",
     "https://gateway.example/v1?X-Amz-Signature=abc",
+    "https://gateway.example/v1?xAuth=secret",
+    "https://gateway.example/v1?xSignature=abc",
+    "https://gateway.example/v1?authSignature=abc",
   ]) {
     try {
       validateProviderOptions({ apiBase: url });

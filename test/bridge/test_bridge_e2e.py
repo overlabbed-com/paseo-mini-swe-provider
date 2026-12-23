@@ -840,6 +840,64 @@ class BridgeE2ETests(unittest.TestCase):
         self.assertLessEqual(len(raw_output), 256_000 + 100)
         self.assertEqual(state["submission"].strip(), "large output done")
 
+    def test_large_successful_submission_is_bounded_in_state_and_exit_message(self) -> None:
+        cwd = tempfile.mkdtemp(prefix="bridge-large-submit-")
+        command = "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\n'; yes A | head -c 600000"
+        outputs = [tool_output(command, 1)]
+        client, _ = self.open_ok(outputs, cwd=cwd, options={"contextWindow": 100000, "compactThreshold": 0.9})
+        client.send({"t": "prompt", "turnId": "tbigsubmit", "text": "submit a large answer"})
+        frames = run_until_turn_end(client)
+        self.assertEqual(frames[-1]["state"], "completed")
+        self.assertEqual(frames[-1]["exitStatus"], "Submitted")
+        state = client.latest_state()
+        serialized = json.dumps(state)
+        self.assertLess(len(serialized), 2_000_000, "large submission must not blow the state frame")
+        self.assertIn("output truncated", state["submission"])
+        self.assertLessEqual(len(state["submission"]), 256_000 + 100)
+        exit_messages = [message for message in state["messages"] if message.get("role") == "exit"]
+        self.assertEqual(len(exit_messages), 1)
+        self.assertIn("output truncated", exit_messages[0]["content"])
+        self.assertLessEqual(len(exit_messages[0]["content"]), 256_000 + 100)
+
+    def test_timeout_kills_rapid_double_fork_reparented_descendant(self) -> None:
+        cwd = tempfile.mkdtemp(prefix="bridge-double-fork-")
+        pid_file = os.path.join(cwd, "grandchild.pid")
+        script_file = os.path.join(cwd, "spawner.py")
+        with open(script_file, "w", encoding="utf-8") as handle:
+            handle.write(
+                "import os, time\n"
+                "if os.fork() == 0:\n"
+                "    os.setsid()\n"
+                "    if os.fork() == 0:\n"
+                f"        open({pid_file!r}, 'w').write(str(os.getpid()))\n"
+                "        time.sleep(30)\n"
+                "    os._exit(0)\n"
+                "time.sleep(30)\n"
+            )
+        command = f"'{sys.executable}' '{script_file}' &"
+        outputs = [tool_output(command, 1), tool_output(submit_command("double fork recovered"), 2)]
+        client, _ = self.open_ok(outputs, cwd=cwd, options={"commandTimeout": 1})
+        pid = None
+        try:
+            client.send({"t": "prompt", "turnId": "tdf", "text": "double fork escape"})
+            started = time.monotonic()
+            frames = run_until_turn_end(client, timeout=10)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 6)
+            self.assertEqual(frames[-1]["state"], "completed")
+            pid = wait_pid_file(pid_file)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and pid_alive(pid):
+                time.sleep(0.05)
+            self.assertFalse(pid_alive(pid), "double-forked reparented descendant must be dead")
+            self.assertEqual(client.latest_state()["submission"].strip(), "double fork recovered")
+        finally:
+            if pid is not None and pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

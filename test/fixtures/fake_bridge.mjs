@@ -193,6 +193,11 @@ if (env.FAKE_BOUNDARY_STDERR_VALUE) {
   process.stderr.write(`${"x".repeat(1024 * 1024 - 5)}${value.slice(0, middle)}`);
   setTimeout(() => process.stderr.write(`${value.slice(middle)} END\n`), 40);
 }
+if (env.FAKE_ALIGNED_STDERR_VALUE) {
+  const value = String(env.FAKE_ALIGNED_STDERR_VALUE);
+  process.stderr.write(`${"x".repeat(1024 * 1024)}${value}`);
+  setTimeout(() => process.stderr.write("\n"), 40);
+}
 if (env.FAKE_HUGE_LINE) process.stdout.write(`${"x".repeat(17 * 1024 * 1024)}\n`);
 rl.on("line", (line) => {
   let frame;

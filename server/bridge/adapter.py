@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -76,6 +77,19 @@ def cap_frame_output(text: str, limit: int = TOOL_OUTPUT_FRAME_LIMIT) -> str:
         return text
     keep = max(0, limit - len(FRAME_OUTPUT_TRUNCATION_MARKER))
     return text[:keep] + FRAME_OUTPUT_TRUNCATION_MARKER
+
+
+def cap_submission_message(message: dict[str, Any]) -> dict[str, Any]:
+    capped = dict(message)
+    if isinstance(capped.get("content"), str):
+        capped["content"] = cap_frame_output(capped["content"])
+    extra = capped.get("extra")
+    if isinstance(extra, dict):
+        new_extra = dict(extra)
+        if isinstance(new_extra.get("submission"), str):
+            new_extra["submission"] = cap_frame_output(new_extra["submission"])
+        capped["extra"] = new_extra
+    return capped
 
 
 def _frame_with_turn(t: str, turn_id: str | None, **fields: Any) -> dict[str, Any]:
@@ -283,17 +297,76 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
         pass
 
 
-def _terminate_tree(process: subprocess.Popen[str], extra_pids: Any = ()) -> None:
-    """Kill the process group plus every descendant observed before and during the run."""
+def _tagged_processes(token: str) -> set[int]:
+    """Find processes carrying this command's unique environment token (survives reparenting)."""
+    marker = f"MINI_SWE_COMMAND_TOKEN={token}".encode()
+    found: set[int] = set()
+    own = os.getpid()
+    if sys.platform.startswith("linux"):
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == own:
+                    continue
+                try:
+                    with open(f"/proc/{pid}/environ", "rb") as handle:
+                        if marker in handle.read().split(b"\0"):
+                            found.add(pid)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return found
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+
+            libc = ctypes.CDLL(ctypes.util.find_library("c"))
+            mib = (ctypes.c_int * 3)(1, 49, 0)  # CTL_KERN, KERN_PROCARGS2
+            listing = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, timeout=1)
+            for line in listing.stdout.split():
+                if not line.isdigit():
+                    continue
+                pid = int(line)
+                if pid == own:
+                    continue
+                mib[2] = pid
+                size = ctypes.c_size_t(0)
+                if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value == 0 or size.value > 32 * 1024 * 1024:
+                    continue
+                buffer = ctypes.create_string_buffer(size.value)
+                if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+                    continue
+                if marker in buffer.raw[: size.value]:
+                    found.add(pid)
+        except Exception:
+            pass
+        return found
+    return found
+
+
+def _terminate_tree(process: subprocess.Popen[str], extra_pids: Any = (), token: str | None = None) -> None:
+    """Kill the process group, tracked descendants and any token-tagged escapees."""
     descendants = set(_descendant_pids(process.pid)) | {int(pid) for pid in extra_pids}
+    if token:
+        descendants |= _tagged_processes(token)
     _kill_group(process)
     for pid in descendants:
-        if pid == process.pid:
+        if pid == process.pid or pid == os.getpid():
             continue
         try:
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             pass
+    if token:
+        for pid in _tagged_processes(token) - {os.getpid()}:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
 
 
 def _drain_after_kill(process: subprocess.Popen[str], timeout: float = 2.0) -> str:
@@ -330,13 +403,15 @@ class ContainedEnvironment(LocalEnvironment):
         self._active_lock = threading.Lock()
         self._active_process: subprocess.Popen[str] | None = None
         self._active_tracked: set[int] = set()
+        self._active_token: str | None = None
 
     def kill_active(self) -> None:
         with self._active_lock:
             process = self._active_process
             tracked = list(self._active_tracked)
+            token = self._active_token
         if process is not None and process.poll() is None:
-            _terminate_tree(process, tracked)
+            _terminate_tree(process, tracked, token)
 
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         if self.abort.is_set():
@@ -344,7 +419,8 @@ class ContainedEnvironment(LocalEnvironment):
         command = str(action.get("command", ""))
         cwd = cwd or self.config.cwd or os.getcwd()
         timeout_value = int(timeout or self.config.timeout)
-        env = os.environ | self.config.env
+        token = uuid.uuid4().hex
+        env = os.environ | self.config.env | {"MINI_SWE_COMMAND_TOKEN": token}
         process: subprocess.Popen[str] | None = None
         aborted: str | None = None
         output: dict[str, Any]
@@ -376,6 +452,7 @@ class ContainedEnvironment(LocalEnvironment):
             with self._active_lock:
                 self._active_process = process
                 self._active_tracked = tracked
+                self._active_token = token
 
             def track_descendants() -> None:
                 while not stop_tracking.is_set():
@@ -392,7 +469,7 @@ class ContainedEnvironment(LocalEnvironment):
                     break
                 except subprocess.TimeoutExpired:
                     if self.abort.is_set():
-                        _terminate_tree(process, tracked)
+                        _terminate_tree(process, tracked, token)
                         aborted = _drain_after_kill(process)
                         output = {
                             "output": aborted,
@@ -401,7 +478,7 @@ class ContainedEnvironment(LocalEnvironment):
                         }
                         break
                     if time.monotonic() >= deadline:
-                        _terminate_tree(process, tracked)
+                        _terminate_tree(process, tracked, token)
                         stdout = _drain_after_kill(process)
                         error = subprocess.TimeoutExpired(command, timeout_value, output=stdout)
                         output = {
@@ -414,7 +491,7 @@ class ContainedEnvironment(LocalEnvironment):
         except Exception as error:  # mirrors LocalEnvironment's failure shape (including Popen errors)
             if process is not None and process.poll() is None:
                 try:
-                    _terminate_tree(process, tracked)
+                    _terminate_tree(process, tracked, token)
                 except Exception:
                     pass
             raw = getattr(error, "output", None) or ""
@@ -435,6 +512,7 @@ class ContainedEnvironment(LocalEnvironment):
                     if self._active_process is process:
                         self._active_process = None
                         self._active_tracked = set()
+                        self._active_token = None
         if aborted is not None:
             try:
                 self._check_finished(output)
@@ -697,7 +775,7 @@ class PaseoAgent(DefaultAgent):
                 try:
                     output = self.env.execute(action)
                 except Submitted as submitted:
-                    submitted_output = _first_text(submitted.messages)
+                    submitted_output = cap_frame_output(_first_text(submitted.messages))
                     outputs.append({"output": submitted_output, "returncode": 0, "exception_info": ""})
                     self.bridge.emit(
                         _frame_with_turn(
@@ -705,7 +783,7 @@ class PaseoAgent(DefaultAgent):
                             self.bridge.current_turn_id,
                             callId=call_id,
                             status="completed",
-                            output=cap_frame_output(submitted_output),
+                            output=submitted_output,
                             exitCode=0,
                         )
                     )
@@ -841,7 +919,7 @@ class PaseoAgent(DefaultAgent):
                     }
                     stop = True
             except Submitted as submitted:
-                self.add_messages(*submitted.messages)
+                self.add_messages(*(cap_submission_message(message) for message in submitted.messages))
                 state = "completed"
                 stop = True
             except TimeExceeded as limit:
@@ -945,6 +1023,12 @@ def _option_error(name: str, message: str) -> BridgeError:
     return BridgeError("INVALID_OPTION", f"Invalid option {name}: {message}")
 
 
+def _normalized_query_name(name: str) -> str:
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", normalized)
+    return re.sub(r"[^a-z0-9]+", "_", normalized.lower())
+
+
 def _validate_option_value(name: str, value: Any) -> Any:
     if name == "python":
         if not isinstance(value, str):
@@ -961,7 +1045,7 @@ def _validate_option_value(name: str, value: Any) -> Any:
         if parsed.username is not None or parsed.password is not None:
             raise _option_error(name, "must not include credentials in the URL")
         for query_name, _ in parse_qsl(parsed.query, keep_blank_values=True):
-            normalized_query = re.sub(r"[^a-z0-9]+", "_", query_name.lower())
+            normalized_query = _normalized_query_name(query_name)
             if is_secret_name(query_name) or re.search(r"(^|_)(?:sig|signature|auth)$", normalized_query):
                 raise _option_error(name, "must not include credentials in the query string")
         return value
