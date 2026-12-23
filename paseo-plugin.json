@@ -1,0 +1,9 @@
+{
+  "id": "mini-swe-provider",
+  "name": "mini-swe-agent",
+  "description": "The bash-only coding agent from the SWE-bench team, as a Paseo provider",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.1"
+  }
+}

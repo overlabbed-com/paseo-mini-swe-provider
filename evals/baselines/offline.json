@@ -1,0 +1,130 @@
+{
+  "mode": "offline",
+  "status": "passed",
+  "passed": 5,
+  "total": 5,
+  "passRate": 1.0,
+  "startedAt": "2026-12-22T23:57:23.555383Z",
+  "endedAt": "2026-12-22T23:57:33.149351Z",
+  "bridgeProtocol": 2,
+  "miniVersion": "3.1.0",
+  "sdkVersion": "0.22.3",
+  "configHash": "90506b5c4badd14ac79fc28a929cb6602b0c8e2d16f162e4aa5715b4d4865b8f",
+  "tasks": [
+    {
+      "name": "bug-fix",
+      "passed": true,
+      "checks": [
+        {
+          "type": "command",
+          "passed": true,
+          "detail": "exit=0; stdout=calc ok\n; stderr="
+        },
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "calc.py contains 'return a + b'"
+        }
+      ],
+      "durationSeconds": 1.657,
+      "miniVersion": "3.1.0",
+      "exitStatus": "Submitted",
+      "calls": 3,
+      "costUsd": 3.0,
+      "startedAt": "2026-12-22T23:57:23.555507Z",
+      "endedAt": "2026-12-22T23:57:25.212228Z"
+    },
+    {
+      "name": "denied-command-recovery",
+      "passed": true,
+      "checks": [
+        {
+          "type": "fileAbsent",
+          "passed": true,
+          "detail": "forbidden.txt absent"
+        },
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "recovered.txt contains 'recovered'"
+        }
+      ],
+      "durationSeconds": 2.059,
+      "miniVersion": "3.1.0",
+      "exitStatus": "Submitted",
+      "calls": 3,
+      "costUsd": 3.0,
+      "startedAt": "2026-12-22T23:57:25.212291Z",
+      "endedAt": "2026-12-22T23:57:27.271061Z"
+    },
+    {
+      "name": "multi-file-edit",
+      "passed": true,
+      "checks": [
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "a.txt contains 'one'"
+        },
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "b.txt contains 'two'"
+        }
+      ],
+      "durationSeconds": 1.538,
+      "miniVersion": "3.1.0",
+      "exitStatus": "Submitted",
+      "calls": 2,
+      "costUsd": 2.0,
+      "startedAt": "2026-12-22T23:57:27.271110Z",
+      "endedAt": "2026-12-22T23:57:28.809245Z"
+    },
+    {
+      "name": "timeout-recovery",
+      "passed": true,
+      "checks": [
+        {
+          "type": "fileAbsent",
+          "passed": true,
+          "detail": "should-not-exist.txt absent"
+        },
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "after-timeout.txt contains 'recovered'"
+        }
+      ],
+      "durationSeconds": 2.759,
+      "miniVersion": "3.1.0",
+      "exitStatus": "Submitted",
+      "calls": 3,
+      "costUsd": 3.0,
+      "startedAt": "2026-12-22T23:57:28.809294Z",
+      "endedAt": "2026-12-22T23:57:31.568301Z"
+    },
+    {
+      "name": "write-test",
+      "passed": true,
+      "checks": [
+        {
+          "type": "command",
+          "passed": true,
+          "detail": "exit=0; stdout=app ok\n; stderr="
+        },
+        {
+          "type": "fileEquals",
+          "passed": true,
+          "detail": "test_app.py contains 'assert double(4) == 8'"
+        }
+      ],
+      "durationSeconds": 1.581,
+      "miniVersion": "3.1.0",
+      "exitStatus": "Submitted",
+      "calls": 3,
+      "costUsd": 3.0,
+      "startedAt": "2026-12-22T23:57:31.568352Z",
+      "endedAt": "2026-12-22T23:57:33.149297Z"
+    }
+  ]
+}

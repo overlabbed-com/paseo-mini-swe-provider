@@ -1,0 +1,7 @@
+{
+  "status": "not_run",
+  "reason": "Live evaluation requires the configured gateway model and was not executed in the offline implementation session.",
+  "model": null,
+  "tasks": [],
+  "note": "Replace with the report produced by scripts/eval.py live --opt-in."
+}

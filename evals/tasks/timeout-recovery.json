@@ -1,0 +1,92 @@
+{
+  "name": "timeout-recovery",
+  "description": "Run a slow command that times out, then recover and write the result.",
+  "setup": {
+    "files": {}
+  },
+  "options": {
+    "commandTimeout": 1
+  },
+  "scriptedOutputs": [
+    {
+      "role": "assistant",
+      "content": "step 1",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"sleep 2; touch should-not-exist.txt\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "sleep 2; touch should-not-exist.txt",
+            "tool_call_id": "call_1"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 2",
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'recovered\\\\n' > after-timeout.txt\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'recovered\\n' > after-timeout.txt",
+            "tool_call_id": "call_2"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 3",
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\\\ntimeout recovered\\\\n'\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\ntimeout recovered\\n'",
+            "tool_call_id": "call_3"
+          }
+        ],
+        "cost": 1
+      }
+    }
+  ],
+  "checks": [
+    {
+      "type": "fileAbsent",
+      "path": "should-not-exist.txt"
+    },
+    {
+      "type": "fileEquals",
+      "path": "after-timeout.txt",
+      "contains": "recovered"
+    }
+  ]
+}

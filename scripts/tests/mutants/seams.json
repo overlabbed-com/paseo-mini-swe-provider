@@ -1,0 +1,60 @@
+{
+  "mutants": [
+    {
+      "id": "capability-gating",
+      "description": "Remove the runtime capability gate before dispatch.",
+      "target": "server/provider.ts",
+      "find": "        requireProviderCapabilities(capabilities, input);",
+      "replace": "        void capabilities; void input;",
+      "test": "node --test test/provider.test.mjs"
+    },
+    {
+      "id": "per-action-permission",
+      "description": "Skip confirm-mode approval for every action.",
+      "target": "server/bridge/adapter.py",
+      "find": "                if self.bridge.should_confirm(command):",
+      "replace": "                if False:",
+      "test": "cd test/bridge && \"$MINI_SWE_PYTHON\" -m unittest test_bridge_e2e.BridgeE2ETests.test_per_action_approval_allows_first_and_denies_second"
+    },
+    {
+      "id": "cancel-kill",
+      "description": "Stop killing the command process group on POSIX.",
+      "target": "server/bridge/adapter.py",
+      "find": "            os.killpg(process.pid, signal.SIGKILL)",
+      "replace": "            pass  # mutant: no process-group kill",
+      "test": "cd test/bridge && \"$MINI_SWE_PYTHON\" -m unittest test_bridge_e2e.BridgeE2ETests.test_interrupt_kills_process_group_and_next_prompt_works"
+    },
+    {
+      "id": "context-window-handling",
+      "description": "Change the missing-context-window error code so the guard is not enforced as specified.",
+      "target": "server/bridge/adapter.py",
+      "find": "                    \"CONTEXT_WINDOW_REQUIRED\",\n                    f\"Model {self.model_name!r} has no known context window for strategy {self.context_class!r}; \"\n                    \"set providerOptions.contextWindow or contextClass 'full'.\",",
+      "replace": "                    \"CONTEXT_WINDOW_WRONG\",\n                    f\"Model {self.model_name!r} has no known context window for strategy {self.context_class!r}; \"\n                    \"set providerOptions.contextWindow or contextClass 'full'.\",",
+      "test": "cd test/bridge && \"$MINI_SWE_PYTHON\" -m unittest test_bridge_unit.BridgeUnitTests.test_gateway_model_missing_context_window_is_a_clear_error"
+    },
+    {
+      "id": "secret-redaction",
+      "description": "Disable substring replacement of configured secret values.",
+      "target": "server/internal/options.ts",
+      "find": "    if (secret !== \"\" && out.includes(secret)) out = out.split(secret).join(\"[redacted]\");",
+      "replace": "    void secret;",
+      "test": "node --test test/options.test.mjs test/security.test.mjs"
+    },
+    {
+      "id": "store-path-safety",
+      "description": "Drop the per-id hash so distinct ids with the same prefix collide.",
+      "target": "server/internal/store.ts",
+      "find": "  const hash = createHash(\"sha256\").update(sessionId, \"utf8\").digest(\"hex\");",
+      "replace": "  const hash = \"0\";",
+      "test": "node --test test/store.test.mjs"
+    },
+    {
+      "id": "version-gate",
+      "description": "Accept any mini version reported by hello.",
+      "target": "server/internal/session.ts",
+      "find": "    if (!isSupportedMiniVersion(hello.miniVersion)) {",
+      "replace": "    if (false) {",
+      "test": "node --test test/session.test.mjs"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "startedAt": "2026-12-22T23:00:00.000Z",
+  "endedAt": "2026-12-22T23:00:04.000Z",
+  "frames": [
+    {"t": "hello", "protocol": 2},
+    {"t": "opened", "model": "deterministic"},
+    {"t": "ready"},
+    {"t": "assistant", "turnId": "t1", "text": "run", "reasoning": "why", "msgIndex": 2},
+    {"t": "usage", "turnId": "t1", "usage": {"inputTokens": 100, "outputTokens": 20, "cachedInputTokens": 5, "totalCostUsd": 0.25}},
+    {"t": "tool_start", "turnId": "t1", "callId": "c1", "command": "sed -n '1,5p' a.py", "cwd": "/work"},
+    {"t": "tool_end", "turnId": "t1", "callId": "c1", "status": "completed", "output": "line1\nline2\n", "exitCode": 0},
+    {"t": "assistant", "turnId": "t1", "text": "edit", "reasoning": "", "msgIndex": 3},
+    {"t": "usage", "turnId": "t1", "usage": {"inputTokens": 150, "outputTokens": 30, "totalCostUsd": 0.25}},
+    {"t": "tool_start", "turnId": "t1", "callId": "c2", "command": "cat > a.py <<'EOF'\nprint('new')\nEOF", "cwd": "/work"},
+    {"t": "tool_end", "turnId": "t1", "callId": "c2", "status": "completed", "output": "", "exitCode": 0},
+    {"t": "tool_start", "turnId": "t1", "callId": "c3", "command": "false", "cwd": "/work"},
+    {"t": "tool_end", "turnId": "t1", "callId": "c3", "status": "failed", "output": "err\n", "exitCode": 1},
+    {"t": "compaction", "turnId": "t1", "id": "compaction:c1", "phase": "completed", "trigger": "auto", "preTokens": 900, "postTokens": 100},
+    {"t": "state", "mini": {"messages": [{"role": "system", "content": "s"}], "cost": 0.5, "nCalls": 3, "exitStatus": "Submitted", "submission": "done", "context": {}}},
+    {"t": "turn_end", "turnId": "t1", "state": "completed", "exitStatus": "Submitted", "metrics": []}
+  ]
+}

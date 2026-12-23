@@ -1,0 +1,49 @@
+{
+  "name": "paseo-mini-swe-provider",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "overlabbed.com",
+  "description": "The bash-only coding agent from the SWE-bench team, as a Paseo provider",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/overlabbed-com/paseo-mini-swe-provider.git"
+  },
+  "homepage": "https://github.com/overlabbed-com/paseo-mini-swe-provider#readme",
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "README.md",
+    "icon.svg",
+    "index.server.ts",
+    "index.client.tsx",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "gen:bridge": "node scripts/gen-bridge-source.mjs",
+    "test": "node --test test/",
+    "test:bridge": "python3 test/bridge/run_all.py",
+    "check:coverage": "node scripts/check-coverage.mjs",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check": "npm run typecheck && npm test && npm run check:coverage && npm run check:docs && npm run gen:bridge -- --check && python3 scripts/mutation-check.py --selftest && python3 scripts/mutation-check.py --suite scripts/tests/mutants/seams.json --min-killed 5",
+    "eval:offline": "python3 scripts/eval.py offline",
+    "eval:live": "python3 scripts/eval.py live --opt-in"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.3",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^26.6.11",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "~5.9.3",
+    "zod": "4.6.7"
+  }
+}

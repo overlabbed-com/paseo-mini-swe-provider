@@ -1,0 +1,64 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Node unit and contract tests
+        run: npm test
+
+      - name: Install pinned mini-swe-agent
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install mini-swe-agent==3.1.0
+
+      - name: Python bridge unit, contract and deterministic e2e
+        env:
+          MINI_SWE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: python3 test/bridge/run_all.py
+
+      - name: Coverage matrix
+        run: npm run check:coverage
+
+      - name: Docs and claims gate
+        run: npm run check:docs
+
+      - name: Embedded bridge drift check
+        run: npm run gen:bridge -- --check
+
+      - name: Mutation selftest
+        run: python3 scripts/mutation-check.py --selftest
+
+      - name: Mutation suite
+        env:
+          MINI_SWE_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: python3 scripts/mutation-check.py --suite scripts/tests/mutants/seams.json --min-killed 5

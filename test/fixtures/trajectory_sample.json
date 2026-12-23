@@ -1,0 +1,58 @@
+{
+  "trajectory_format": "mini-swe-agent-1.1",
+  "info": {
+    "model_stats": {
+      "instance_cost": 0.75,
+      "api_calls": 4
+    },
+    "exit_status": "Submitted",
+    "submission": "done"
+  },
+  "messages": [
+    {"role": "system", "content": "system"},
+    {"role": "user", "content": "fix the bug", "extra": {"turn_id": "t1"}},
+    {
+      "role": "assistant",
+      "content": "read the file",
+      "extra": {
+        "actions": [{"command": "cat a.py", "tool_call_id": "c1"}],
+        "cost": 0.25,
+        "timestamp": 100.0,
+        "response": {"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}}
+      }
+    },
+    {"role": "tool", "tool_call_id": "c1", "content": "", "extra": {"raw_output": "print('hi')\n", "returncode": 0, "timestamp": 100.5}},
+    {
+      "role": "assistant",
+      "content": "edit the file",
+      "extra": {
+        "actions": [{"command": "cat > a.py <<'EOF'\nprint('hello')\nEOF", "tool_call_id": "c2"}],
+        "cost": 0.25,
+        "timestamp": 101.0,
+        "response": {"usage": {"prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180}}
+      }
+    },
+    {"role": "tool", "tool_call_id": "c2", "content": "", "extra": {"raw_output": "", "returncode": 0, "timestamp": 101.5}},
+    {
+      "role": "assistant",
+      "content": "run tests",
+      "extra": {
+        "actions": [{"command": "python3 test.py", "tool_call_id": "c3"}],
+        "cost": 0.25,
+        "timestamp": 102.0,
+        "response": {"usage": {"prompt_tokens": 180, "completion_tokens": 25, "total_tokens": 205}}
+      }
+    },
+    {"role": "tool", "tool_call_id": "c3", "content": "", "extra": {"raw_output": "fail\n", "returncode": 1, "timestamp": 102.2}},
+    {
+      "role": "assistant",
+      "content": "submit",
+      "extra": {
+        "actions": [{"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT", "tool_call_id": "c4"}],
+        "cost": 0.0,
+        "timestamp": 104.0
+      }
+    },
+    {"role": "exit", "content": "done", "extra": {"exit_status": "Submitted", "submission": "done", "timestamp": 104.0}}
+  ]
+}

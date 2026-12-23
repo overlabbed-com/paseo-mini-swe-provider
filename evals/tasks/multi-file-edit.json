@@ -1,0 +1,67 @@
+{
+  "name": "multi-file-edit",
+  "description": "Create a.txt and b.txt with the expected contents.",
+  "setup": {
+    "files": {}
+  },
+  "scriptedOutputs": [
+    {
+      "role": "assistant",
+      "content": "step 1",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'one\\\\n' > a.txt && printf 'two\\\\n' > b.txt\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'one\\n' > a.txt && printf 'two\\n' > b.txt",
+            "tool_call_id": "call_1"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 2",
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\\\ncreated\\\\n'\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\ncreated\\n'",
+            "tool_call_id": "call_2"
+          }
+        ],
+        "cost": 1
+      }
+    }
+  ],
+  "checks": [
+    {
+      "type": "fileEquals",
+      "path": "a.txt",
+      "contains": "one"
+    },
+    {
+      "type": "fileEquals",
+      "path": "b.txt",
+      "contains": "two"
+    }
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "name": "bug-fix",
+  "description": "Fix the subtraction bug in calc.py and prove it with the test.",
+  "setup": {
+    "files": {
+      "calc.py": "def add(a, b):\n    return a - b\n",
+      "test_calc.py": "from calc import add\nassert add(2, 3) == 5\nprint('calc ok')\n"
+    }
+  },
+  "scriptedOutputs": [
+    {
+      "role": "assistant",
+      "content": "step 1",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"python3 - <<'PY'\\nfrom pathlib import Path\\np = Path('calc.py')\\np.write_text(p.read_text().replace('return a - b', 'return a + b'))\\nPY\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "python3 - <<'PY'\nfrom pathlib import Path\np = Path('calc.py')\np.write_text(p.read_text().replace('return a - b', 'return a + b'))\nPY",
+            "tool_call_id": "call_1"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 2",
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"python3 test_calc.py\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "python3 test_calc.py",
+            "tool_call_id": "call_2"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 3",
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\\\nfixed calc\\\\n'\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\nfixed calc\\n'",
+            "tool_call_id": "call_3"
+          }
+        ],
+        "cost": 1
+      }
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "run": "python3 test_calc.py",
+      "expectExit": 0
+    },
+    {
+      "type": "fileEquals",
+      "path": "calc.py",
+      "contains": "return a + b"
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "name": "write-test",
+  "description": "Add a test for app.double and run it.",
+  "setup": {
+    "files": {
+      "app.py": "def double(x):\n    return x * 2\n"
+    }
+  },
+  "scriptedOutputs": [
+    {
+      "role": "assistant",
+      "content": "step 1",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cat > test_app.py <<'EOF'\\nfrom app import double\\nassert double(4) == 8\\nprint('app ok')\\nEOF\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "cat > test_app.py <<'EOF'\nfrom app import double\nassert double(4) == 8\nprint('app ok')\nEOF",
+            "tool_call_id": "call_1"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 2",
+      "tool_calls": [
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"python3 test_app.py\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "python3 test_app.py",
+            "tool_call_id": "call_2"
+          }
+        ],
+        "cost": 1
+      }
+    },
+    {
+      "role": "assistant",
+      "content": "step 3",
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\\\ntested\\\\n'\"}"
+          }
+        }
+      ],
+      "extra": {
+        "actions": [
+          {
+            "command": "printf 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\\ntested\\n'",
+            "tool_call_id": "call_3"
+          }
+        ],
+        "cost": 1
+      }
+    }
+  ],
+  "checks": [
+    {
+      "type": "command",
+      "run": "python3 test_app.py",
+      "expectExit": 0
+    },
+    {
+      "type": "fileEquals",
+      "path": "test_app.py",
+      "contains": "assert double(4) == 8"
+    }
+  ]
+}
